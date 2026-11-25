@@ -1,0 +1,1 @@
+from PIL import Image; print(Image.open('/home/squirtle/Desktop/graduation_project/RoboDojo/outputs/insert_key_grasp/run20/000_hover/overlay.png').size)

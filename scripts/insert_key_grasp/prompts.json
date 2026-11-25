@@ -1,0 +1,14 @@
+{
+  "source": "Codex multimodal visual inspection of outputs/insert_key_left_above/cam_left_wrist.png; pixel coordinates at 640x480",
+  "image_size": [640,480],
+  "key_bbox_xyxy": [296,25,416,166],
+  "grasp_point_xy": [368,69],
+  "receiver_point_xy": [320,140],
+  "shaft_points_xy": [[334,115],[389,38]],
+  "grasp_description": "Pinch the upper shaft near the teeth; leave the round bow free for the right gripper; close perpendicular to the shaft and approach vertically downward.",
+  "objects": [
+    {"id":1,"name":"key","box":[296,25,416,166],"points":[[320,140],[365,77]],"labels":[1,1]},
+    {"id":2,"name":"left_finger","box":[0,251,130,480],"points":[[99,289],[43,383],[151,417]],"labels":[1,1,0]},
+    {"id":3,"name":"right_finger","box":[510,249,640,480],"points":[[541,291],[598,383],[484,415]],"labels":[1,1,0]}
+  ]
+}

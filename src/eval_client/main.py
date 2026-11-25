@@ -259,6 +259,10 @@ def main():
     num_envs = args_cli.num_envs
     eval_cfg_name = args_cli.env_cfg_type
     eval_cfg = load_yaml(os.path.join(ENV_CONFIG_PATH, eval_cfg_name + ".yml"))
+    if args_cli.policy_name == "Q0_Preview":
+        # Q0's geometry tools require calibrated RGB observations.
+        vision_cfg = eval_cfg.setdefault("observation", {}).setdefault("vision", {})
+        vision_cfg.update(intrinsic_matrix=True, extrinsic_matrix=True)
     eval_cfg["task_name"] = task_name
     eval_cfg["num_envs"] = num_envs
     eval_cfg["device_id"] = args_cli.device_id
@@ -308,6 +312,11 @@ def main():
             "deploy_cfg": deploy_cfg,
         }
     )
+    if args_cli.policy_name == "Q0_Preview":
+        # Q0 plans in its policy service and sends joint actions. Avoid a second,
+        # unused CuRobo instance competing with it for GPU memory in the simulator.
+        for robot_cfg in env_cfg.robot.robots:
+            robot_cfg.need_planner = False
     capped_num_envs = resolve_random_task_num_envs(task_name, num_envs, env_cfg.sim)
     if capped_num_envs != num_envs:
         print(

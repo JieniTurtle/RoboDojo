@@ -8,6 +8,20 @@
 | [install.sh](install.sh) | One-time environment setup (conda, Isaac Sim, submodules) |
 | [init_assets.sh](init_assets.sh) | Download robot/object assets |
 | [eval_policy.sh](eval_policy.sh) | Isaac Sim eval client (called by `robodojo.sh client` and XPolicyLab) |
+| [mark_pixel.py](mark_pixel.py) | Mark a pixel coordinate on an image (requires Pillow) |
+
+## Mark an image pixel
+
+```bash
+python scripts/mark_pixel.py path/to/image.png 320 240
+python scripts/mark_pixel.py path/to/image.png 320 240 -o path/to/marked.png
+```
+
+Coordinates are zero-based `(x, y)`: `x` is the column from the left and `y`
+is the row from the top. The script draws a red circle, crosshair, and coordinate
+label. By default it saves `<image_stem>_marked.png` next to the input, leaving
+the original untouched. Install the dependency with `python -m pip install Pillow`
+if it is not already available.
 
 ## Typical eval flow
 

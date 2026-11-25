@@ -1,0 +1,24 @@
+{
+  "source": "Assistant visual annotation of run33/035_handover_ready RGB images after the 5 cm lift and wrist aiming; xyxy pixels, origin top left. Visible key only, not the occluded shaft. No renderer masks used to create these prompts.",
+  "reference_dir": "outputs/insert_key_grasp/run33/035_handover_ready",
+  "cam_head": {
+    "image_size": [640, 480],
+    "grasp_point_xy": [335, 238],
+    "tip_points_xy": [[404, 214], [410, 271]],
+    "objects": [
+      {"id": 1, "name": "visible key bow and shaft", "box": [309, 229, 345, 248], "points": [[334, 235], [337, 240], [318, 235], [333, 252], [340, 226]], "labels": [1, 1, 1, 0, 0]},
+      {"id": 2, "name": "right gripper upper black finger", "box": [401, 174, 484, 244], "points": [[439, 200], [455, 191], [471, 218], [438, 227], [494, 233]], "labels": [1, 1, 1, 0, 0]},
+      {"id": 3, "name": "right gripper lower black finger", "box": [406, 258, 498, 300], "points": [[438, 276], [461, 286], [485, 291], [437, 253], [501, 280]], "labels": [1, 1, 1, 0, 0]}
+    ]
+  },
+  "cam_right_wrist": {
+    "image_size": [640, 480],
+    "grasp_point_xy": [334, 217],
+    "tip_points_xy": [[123, 286], [516, 294]],
+    "objects": [
+      {"id": 1, "name": "key bow viewed edge-on and in shadow", "box": [305, 204, 357, 230], "points": [[321, 211], [344, 217], [300, 203], [337, 239], [364, 219]], "labels": [1, 1, 0, 0, 0]},
+      {"id": 2, "name": "right gripper image-left black finger", "box": [0, 249, 130, 480], "points": [[69, 312], [104, 290], [46, 412], [22, 451], [151, 299], [120, 420]], "labels": [1, 1, 1, 1, 0, 0]},
+      {"id": 3, "name": "right gripper image-right black finger", "box": [504, 244, 640, 480], "points": [[545, 305], [526, 280], [566, 348], [611, 430], [635, 464], [488, 302], [536, 423]], "labels": [1, 1, 1, 1, 1, 0, 0]}
+    ]
+  }
+}
