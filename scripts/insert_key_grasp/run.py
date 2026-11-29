@@ -7,21 +7,33 @@ parser.add_argument('--output-dir', default='outputs/insert_key_grasp/run')
 parser.add_argument('--sam2-device', choices=('cuda:0', 'cpu'), default='cuda:0',
                     help='SAM2 inference device in its isolated worker (default: cuda:0)')
 parser.add_argument('--stop-after-close', action='store_true', help='Skip lift and handover preparation')
+parser.add_argument('--stop-after-lift', action='store_true', help='Save the verified left grasp and stop before handover')
 parser.add_argument('--stop-at-handover-ready', action='store_true', help='Stop before the right-hand visual transfer')
+parser.add_argument('--transfer-prompts', type=Path, help='Override the two-view RGB bow annotations')
 parser.add_argument('--insert', action='store_true', help='Continue verified transfer into visual insertion')
 parser.add_argument('--capture-insert-pose', action='store_true', help='Stage and save insertion observations without descending')
 parser.add_argument('--insert-seed', type=Path, help='Reuse annotations from a previous insertion output directory')
 parser.add_argument('--insert-vlm-command', help='Override the default 4141 GPT-6 Astra vision command')
+parser.add_argument('--resume-checkpoint', type=Path, help='Restore a saved stage checkpoint')
 parser.add_argument('--no-video', action='store_true', help='Disable continuous execution recording')
 parser.add_argument('--video-fps', type=int, choices=(10,25,50), default=25,
                     help='Simulation-time video sample rate (default: 25)')
 args = parser.parse_args()
-if (args.insert or args.capture_insert_pose) and (args.stop_after_close or args.stop_at_handover_ready):
+if (args.insert or args.capture_insert_pose) and (
+        args.stop_after_close or args.stop_after_lift or args.stop_at_handover_ready):
     parser.error('Insertion staging cannot be combined with early-stop flags')
 if args.insert and args.capture_insert_pose:
     parser.error('Choose either --insert or --capture-insert-pose')
 if args.insert_seed and not args.insert:
     parser.error('--insert-seed requires --insert')
+if args.resume_checkpoint and not args.resume_checkpoint.is_file():
+    parser.error('--resume-checkpoint requires an existing checkpoint file')
+if args.transfer_prompts and not args.transfer_prompts.is_file():
+    parser.error('--transfer-prompts requires an existing annotation file')
+if args.resume_checkpoint and (args.stop_after_close or args.stop_after_lift):
+    parser.error('Cannot stop before a restored stage')
+if args.stop_after_lift and (args.stop_after_close or args.stop_at_handover_ready):
+    parser.error('Choose one early-stop flag')
 if args.insert_vlm_command and not (args.insert or args.capture_insert_pose):
     parser.error('--insert-vlm-command requires an insertion stage')
 from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
@@ -48,11 +60,7 @@ try:
     cfg.sim.scene.num_envs = 1
     cfg.sim.seed = [0]
     cfg.sim.device = 'cuda:0'
-    cfg.sim.render = {'rendering_mode': 'performance', 'enable_reflections': False, 'enable_global_illumination': False, 'enable_translucency': False}
-    cfg.camera.default_frequency = 25
-    # Renderer instance masks validate visibility; they are not SAM2 control masks.
-    cfg.camera.annotator.cam_right_wrist.instance_validation = {
-        'type': 'instance_id_segmentation_fast', 'device': 'cpu'}
+    cfg.camera.default_frequency = eval_cfg['observation']['collect_freq']
     for robot in cfg.robot.robots:
         robot.need_planner = False
     env = insert_key(cfg, app)
@@ -125,29 +133,42 @@ try:
     fingertip_offset=finger_origin_x+tip_mesh_x-robot.gripper_bias
     grasp_plane_z=table_z+.004
     floor_z=grasp_plane_z+fingertip_offset
-    saved = json.loads((base/'outputs/insert_key_left_above/state.json').read_text())
-    q_saved = torch.tensor([saved['left_joint_positions']], device=env.device,dtype=torch.float32)
-    # Restore the requested initial state exactly; subsequent movements use joint drives.
-    arm.write_joint_state_to_sim(q_saved, torch.zeros_like(q_saved), joint_ids=joint_ids)
-    arm.set_joint_position_target(q_saved,joint_ids=joint_ids)
-    arm.set_joint_velocity_target(torch.zeros_like(q_saved),joint_ids=joint_ids)
-    for _ in range(100): env.sim_step(render=False)
     low=np.maximum(low,-np.pi); high=np.minimum(high,np.pi)
     def tip_pose(which=None):
         which=robot if which is None else which
         p=rm.get_real_endpose(which,is_relative=False)[0]
         r=Rotation.from_quat(p[[4,5,6,3]]).as_matrix()
         return p[:3]+r[:,0]*which.gripper_bias,r
-    start_tip,_=tip_pose()
-    assert np.linalg.norm(start_tip-saved['actual_tip'])<.002, 'Hover restore mismatch'
-    (out/'initial_state.json').write_text(json.dumps({'tip':start_tip.tolist(),'table_z':table_z,'fingertip_offset_m':fingertip_offset,'source':saved},indent=2))
+    from scripts.insert_key_grasp.checkpoint import HOLDING_ARM, restore_checkpoint, save_checkpoint
+
+    checkpoint = None
+    initial_phase = 'initial_hover'
+    if args.resume_checkpoint:
+        checkpoint = restore_checkpoint(args.resume_checkpoint, env, tip_pose)
+        if checkpoint['stage'] != 'left_lifted' and not (args.insert or args.capture_insert_pose):
+            raise ValueError('A right-hand checkpoint requires --insert or --capture-insert-pose')
+        if checkpoint['stage'] in ('standoff', 'pre_descent') and not args.insert:
+            raise ValueError('Resuming an insertion-stage checkpoint requires --insert')
+        saved = str(args.resume_checkpoint.resolve())
+        initial_phase = 'restored_' + checkpoint['stage']
+        start_tip, _ = tip_pose(rm.get_robot_by_arm_name(HOLDING_ARM[checkpoint['stage']]))
+    else:
+        saved = json.loads((base/'outputs/insert_key_left_above/state.json').read_text())
+        q_saved = torch.tensor([saved['left_joint_positions']], device=env.device,dtype=torch.float32)
+        arm.write_joint_state_to_sim(q_saved, torch.zeros_like(q_saved), joint_ids=joint_ids)
+        arm.set_joint_position_target(q_saved,joint_ids=joint_ids)
+        arm.set_joint_velocity_target(torch.zeros_like(q_saved),joint_ids=joint_ids)
+        for _ in range(100): env.sim_step(render=False)
+        start_tip,_=tip_pose()
+        assert np.linalg.norm(start_tip-saved['actual_tip'])<.002, 'Hover restore mismatch'
+    (out/'initial_state.json').write_text(json.dumps({'tip':start_tip.tolist(),'table_z':table_z,'fingertip_offset_m':fingertip_offset,'source':saved,'phase':initial_phase},indent=2))
     prompts_path=out/'prompts.json'
     prompts_path.write_text((base/'scripts/insert_key_grasp/prompts.json').read_text())
     if not args.no_video:
         from scripts.insert_key_grasp.recording import ExecutionRecorder
         recorder=ExecutionRecorder(env,out,float(cfg.sim.dt)*int(cfg.sim.decimation),args.video_fps)
         env.execution_recorder=recorder
-        recorder.capture('initial_hover')
+        recorder.capture(initial_phase)
     worker_env=os.environ.copy()
     worker_env['SAM2_DEVICE']=args.sam2_device
     if args.sam2_device == 'cpu':
@@ -291,70 +312,113 @@ try:
         response=json.loads(line)
         if not response['ok']: raise RuntimeError(response['error'])
         return response['result']
-    first=observe('hover')
-    grasp_world=ray_plane(first['grasp'],first,grasp_plane_z)
-    shaft=np.array(json.loads((base/'scripts/insert_key_grasp/prompts.json').read_text())['shaft_points_xy'])
-    axis=ray_plane(shaft[1],first,grasp_plane_z)-ray_plane(shaft[0],first,grasp_plane_z)
-    axis[2]=0;axis/=np.linalg.norm(axis)
-    opening=np.cross([0,0,-1],axis);opening/=np.linalg.norm(opening)
-    down=np.array([0.,0.,-1.]); current_r=tip_pose()[1]
-    options=[np.column_stack([down,y,np.cross(down,y)]) for y in (opening,-opening)]
-    goal_r=min(options,key=lambda r:Rotation.from_matrix(r@current_r.T).magnitude())
-    (out/'visual_plan.json').write_text(json.dumps({'table_z':table_z,'contact_plane_z':grasp_plane_z,'control_reference_final_z':floor_z,
-        'grasp_world_from_rgb_and_table_plane':grasp_world.tolist(),'closing_axis_world':goal_r[:,1].tolist()},indent=2))
-    if np.linalg.norm(grasp_world[:2]-start_tip[:2])>.08:
-        raise RuntimeError('Visual grasp projection inconsistent with hover; check calibration')
-    move_tip(np.r_[grasp_world[:2],start_tip[2]],goal_r)
-    obs=observe('rotated')
-    # Frequent observations preserve temporal mask association as the wrist approaches.
-    for z in np.linspace(start_tip[2],floor_z,10)[1:]:
-        grasp_world=ray_plane(obs['grasp'],obs,grasp_plane_z)
-        target=np.r_[grasp_world[:2],z]
-        if np.linalg.norm(target[:2]-tip_pose()[0][:2])>.035:
-            raise RuntimeError('Tracked key jumped; refuse descent')
-        move_tip(target,goal_r)
-        obs=observe('descending')
-    aligned=False
-    for attempt in range(6):
-        # Line incidence alone is insufficient: point must be between both tips,
-        # and the midpoint must approach the selected grasp point.
-        aligned=(obs['line_distance_px']<=6 and .15<=obs['segment_fraction']<=.85
-                 and obs['midpoint_error_px']<=12)
-        if aligned: break
-        grasp_world=ray_plane(obs['grasp'],obs,grasp_plane_z)
-        center_world=ray_plane(obs['midpoint'],obs,grasp_plane_z)
-        correction=grasp_world[:2]-center_world[:2]
-        if np.linalg.norm(correction)>.025: raise RuntimeError('Visual alignment correction too large')
-        correction*=min(1.,.006/max(np.linalg.norm(correction),1e-9))
-        target=tip_pose()[0];target[:2]+=correction;target[2]=floor_z
-        move_tip(target,goal_r)
-        obs=observe('aligning')
-    if not aligned: raise RuntimeError('Alignment gate failed; gripper stays open')
-    (out/'preclose_gate.json').write_text(json.dumps(obs,indent=2))
-    receiver_world=ray_plane(obs['receiver_grasp'],obs,grasp_plane_z)
-    receiver_local=tip_pose()[1].T@(receiver_world-tip_pose()[0])
-    gripper_start=arm.data.joint_pos[:,robot.gripper_joint_indices].clone()
-    # Incremental closure; keep both the source images and temporal SAM2 masks.
-    for close_fraction in np.linspace(.2,1.,5):
-        if recorder is not None: recorder.set_phase(f'closing {close_fraction:.0%}')
-        target=gripper_start*(1-close_fraction)
-        arm.set_joint_position_target(target,joint_ids=robot.gripper_joint_indices)
-        for _ in range(100): env.sim_step(render=False)
-        obs=observe('closing')
-    result={'status':'closed_after_visual_alignment','lift_test_performed':False,
-        'final_tip':tip_pose()[0].tolist(),'final_gripper_joints':arm.data.joint_pos[:,robot.gripper_joint_indices].cpu().tolist(),
-        'frames':len(frames),'note':'Closure alone is not proof of a stable grasp.'}
-    if not args.stop_after_close:
+    def grasp_left():
+        first=observe('hover')
+        grasp_world=ray_plane(first['grasp'],first,grasp_plane_z)
+        shaft=np.array(json.loads((base/'scripts/insert_key_grasp/prompts.json').read_text())['shaft_points_xy'])
+        axis=ray_plane(shaft[1],first,grasp_plane_z)-ray_plane(shaft[0],first,grasp_plane_z)
+        axis[2]=0;axis/=np.linalg.norm(axis)
+        opening=np.cross([0,0,-1],axis);opening/=np.linalg.norm(opening)
+        down=np.array([0.,0.,-1.]); current_r=tip_pose()[1]
+        options=[np.column_stack([down,y,np.cross(down,y)]) for y in (opening,-opening)]
+        goal_r=min(options,key=lambda r:Rotation.from_matrix(r@current_r.T).magnitude())
+        (out/'visual_plan.json').write_text(json.dumps({'table_z':table_z,'contact_plane_z':grasp_plane_z,'control_reference_final_z':floor_z,
+            'grasp_world_from_rgb_and_table_plane':grasp_world.tolist(),'closing_axis_world':goal_r[:,1].tolist()},indent=2))
+        if np.linalg.norm(grasp_world[:2]-start_tip[:2])>.08:
+            raise RuntimeError('Visual grasp projection inconsistent with hover; check calibration')
+        move_tip(np.r_[grasp_world[:2],start_tip[2]],goal_r)
+        obs=observe('rotated')
+        # Frequent observations preserve temporal mask association as the wrist approaches.
+        for z in np.linspace(start_tip[2],floor_z,10)[1:]:
+            grasp_world=ray_plane(obs['grasp'],obs,grasp_plane_z)
+            target=np.r_[grasp_world[:2],z]
+            if np.linalg.norm(target[:2]-tip_pose()[0][:2])>.035:
+                raise RuntimeError('Tracked key jumped; refuse descent')
+            move_tip(target,goal_r)
+            obs=observe('descending')
+        aligned=False
+        for attempt in range(6):
+            # Line incidence alone is insufficient: point must be between both tips,
+            # and the midpoint must approach the selected grasp point.
+            aligned=(obs['line_distance_px']<=6 and .15<=obs['segment_fraction']<=.85
+                     and obs['midpoint_error_px']<=12)
+            if aligned: break
+            grasp_world=ray_plane(obs['grasp'],obs,grasp_plane_z)
+            center_world=ray_plane(obs['midpoint'],obs,grasp_plane_z)
+            correction=grasp_world[:2]-center_world[:2]
+            if np.linalg.norm(correction)>.025: raise RuntimeError('Visual alignment correction too large')
+            correction*=min(1.,.006/max(np.linalg.norm(correction),1e-9))
+            target=tip_pose()[0];target[:2]+=correction;target[2]=floor_z
+            move_tip(target,goal_r)
+            obs=observe('aligning')
+        if not aligned: raise RuntimeError('Alignment gate failed; gripper stays open')
+        (out/'preclose_gate.json').write_text(json.dumps(obs,indent=2))
+        gripper_start=arm.data.joint_pos[:,robot.gripper_joint_indices].clone()
+        # Incremental closure; keep both the source images and temporal SAM2 masks.
+        for close_fraction in np.linspace(.2,1.,5):
+            if recorder is not None: recorder.set_phase(f'closing {close_fraction:.0%}')
+            target=gripper_start*(1-close_fraction)
+            arm.set_joint_position_target(target,joint_ids=robot.gripper_joint_indices)
+            for _ in range(100): env.sim_step(render=False)
+            obs=observe('closing')
+        result={'status':'closed_after_visual_alignment','lift_test_performed':False,
+            'final_tip':tip_pose()[0].tolist(),'final_gripper_joints':arm.data.joint_pos[:,robot.gripper_joint_indices].cpu().tolist(),
+            'frames':len(frames),'note':'Closure alone is not proof of a stable grasp.'}
+        return result
+
+    lift_reference = lifted = None
+    handover_frame = 0
+    if checkpoint is None:
+        hover_tip, hover_orientation = tip_pose(robot)
+        result = grasp_left()
+        if not args.stop_after_close:
+            from scripts.insert_key_grasp.handover import lift_key
+
+            lift_reference, lifted = lift_key(env, out, tip_pose, move_tip, len(frames))
+            lift_reference.update(left_hover_tip=hover_tip.tolist(),
+                                  left_hover_orientation=hover_orientation.tolist())
+            save_checkpoint(out/'left_lifted_checkpoint.json', env, tip_pose, 'left_lifted',
+                            lift_reference=lift_reference)
+            handover_frame = len(frames) + 1
+            result.update(status='left_lifted', lift_test_performed=True, lift_verified=True,
+                          final_tip=lifted['left_tip'], frames=handover_frame)
+    else:
+        result = {'status': initial_phase, 'resumed_from': saved}
+        if checkpoint['stage'] == 'left_lifted':
+            lift_reference = checkpoint['lift_reference']
+            result.update(lift_test_performed=True, lift_verified=True)
+        else:
+            result['transfer_verified'] = True
+
+    if lift_reference is not None and not args.stop_after_lift:
         from scripts.insert_key_grasp.handover import prepare_handover
-        result.update(prepare_handover(env, out, tip_pose, move_tip, receiver_local, len(frames),
-            track_masks=None if args.stop_at_handover_ready else transfer_masks))
+
+        left_hover = None
+        if not args.stop_at_handover_ready:
+            if 'left_hover_tip' in lift_reference and 'left_hover_orientation' in lift_reference:
+                left_hover = tuple(np.asarray(lift_reference[field])
+                                   for field in ('left_hover_tip', 'left_hover_orientation'))
+            else:
+                hover_state = json.loads((base/'outputs/insert_key_left_above/state.json').read_text())
+                hover_wrist = fk(hover_state['left_joint_positions'])
+                left_hover = (hover_wrist[:3, 3] + hover_wrist[:3, 0]*robot.gripper_bias,
+                              hover_wrist[:3, :3])
+        result.update(prepare_handover(env, out, tip_pose, move_tip, handover_frame,
+                      track_masks=None if args.stop_at_handover_ready else transfer_masks,
+                      lifted=lifted, prompts_path=args.transfer_prompts, left_hover=left_hover))
+        if result.get('transfer_verified'):
+            save_checkpoint(out/'right_transferred_checkpoint.json', env, tip_pose, 'right_transferred')
+
     if args.insert or args.capture_insert_pose:
         from scripts.insert_key_grasp.insertion import insert_from_right
+
         if not result.get('transfer_verified'):
             raise RuntimeError('Insertion requires a verified right-only grasp')
+        insertion_checkpoint = (checkpoint if checkpoint and checkpoint['stage'] in
+                                ('standoff', 'pre_descent') else None)
         result.update(insert_from_right(env, out, tip_pose, move_tip, transfer_masks,
                                       args.insert_vlm_command, capture_only=args.capture_insert_pose,
-                                      seed=args.insert_seed))
+                                      seed=args.insert_seed, checkpoint=insertion_checkpoint))
     (out/'result.json').write_text(json.dumps(result,indent=2))
     print('GRASP_FLOW_COMPLETE',result,flush=True)
     if recorder is not None: recorder.close('completed')

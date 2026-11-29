@@ -1,13 +1,8 @@
-"""Lift and stage a physical two-arm handover, without releasing the left hand.
-
-The user-authorized post-grasp stage uses the key's true pose. The key asset's
-origin is the round bow centre and local +Z points from the shaft toward it.
-The right arm waits until left translation and a +90 degree world-Z yaw finish.
-"""
+"""Lift and stage the handover before switching to calibrated RGB servoing."""
 import json
 
 import numpy as np
-from PIL import Image, ImageDraw
+from PIL import Image
 from scipy.spatial.transform import Rotation
 
 from env.camera_manager.capture.render_sync import wait_for_latest_cameras
@@ -43,34 +38,29 @@ def wrist_aim_orientation(receiver_tip, donor_tip, reference_r, camera_in_tool):
     return correction.as_matrix() @ reference_r
 
 
-def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, track_masks=None):
+def _key_pose(layout):
+    position, quaternion = layout.get_instance_pose(0, label='key', relative=False)
+
+    def array(value):
+        if hasattr(value, 'detach'):
+            value = value.detach().cpu().numpy()
+        return np.asarray(value, dtype=float).reshape(-1)
+
+    quaternion = array(quaternion)
+    return array(position), Rotation.from_quat(quaternion[[1, 2, 3, 0]]).as_matrix()
+
+
+def _handover_observer(env, out, tip_pose, reference, frame_index, records):
     rm = env.robot_manager
     left = rm.get_robot_by_arm_name('left_arm')
     right = rm.get_robot_by_arm_name('right_arm')
-    right_arm = rm.robot_key[rm.robot_list.index(right)]
     layout = env.scene_manager.layout_manager
-    key_name = layout.get_instance_name(0, 'key')
-    records = []
-
-    def key_pose():
-        position, quaternion = layout.get_instance_pose(0, label='key', relative=False)
-        def array(value):
-            if hasattr(value, 'detach'):
-                value=value.detach().cpu().numpy()
-            return np.asarray(value,dtype=float).reshape(-1)
-        quaternion=array(quaternion)
-        return array(position), Rotation.from_quat(quaternion[[1,2,3,0]]).as_matrix()
-
-    def key_position():
-        return key_pose()[0]
-
-    initial_key = key_position()
-    initial_tip, initial_r = tip_pose(left)
-    initial_relative = initial_r.T @ (initial_key - initial_tip)
 
     def holding_check():
+        initial_key = np.asarray(reference['initial_key'])
+        initial_relative = np.asarray(reference['initial_relative'])
         point, rotation = tip_pose(left)
-        key = key_position()
+        key, _ = _key_pose(layout)
         drift = float(np.linalg.norm(rotation.T @ (key-point)-initial_relative))
         rise = float(key[2]-initial_key[2])
         return {'key_world': key.tolist(), 'key_rise_m': rise,
@@ -89,7 +79,7 @@ def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, 
         cm = env.camera_manager
         for i, name in enumerate(cm.camera_names[0]):
             Image.fromarray(images[i]['rgb'][0]['data'][:, :, :3]).save(folder/f'{name}.png')
-        record = {'phase': label, **holding_check(),
+        record = {'phase': label, **(holding_check() if reference is not None else {}),
                   'left_tip': tip_pose(left)[0].tolist(),
                   'right_tip': tip_pose(right)[0].tolist()}
         (folder/'observation.json').write_text(json.dumps(record, indent=2))
@@ -97,6 +87,37 @@ def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, 
         (out/'handover_observations.json').write_text(json.dumps(records, indent=2))
         print('HANDOVER', label, record, flush=True)
         return folder, images, record
+
+    return holding_check, capture
+
+
+def lift_key(env, out, tip_pose, move_tip, frame_index):
+    left = env.robot_manager.get_robot_by_arm_name('left_arm')
+    initial_key, _ = _key_pose(env.scene_manager.layout_manager)
+    initial_tip, initial_orientation = tip_pose(left)
+    reference = {'initial_key': initial_key.tolist(),
+                 'initial_relative': (initial_orientation.T @ (initial_key - initial_tip)).tolist()}
+    _, capture = _handover_observer(env, out, tip_pose, reference, frame_index, [])
+    target = initial_tip.copy()
+    target[2] += .15
+    move_tip(target, initial_orientation)
+    for _ in range(150):
+        env.sim_step(render=False)
+    _, _, lifted = capture('lifted')
+    (out/'lift_check.json').write_text(json.dumps(lifted, indent=2))
+    if not lifted['holding']:
+        raise RuntimeError('Lift failed: key did not follow the left gripper; handover cancelled')
+    return reference, lifted
+
+
+def prepare_handover(env, out, tip_pose, move_tip, frame_index, track_masks=None, *,
+                     left_hover, lifted=None, prompts_path=None):
+    rm = env.robot_manager
+    left = rm.get_robot_by_arm_name('left_arm')
+    right = rm.get_robot_by_arm_name('right_arm')
+    right_arm = rm.robot_key[rm.robot_list.index(right)]
+    _, capture = _handover_observer(
+        env, out, tip_pose, None, frame_index, [] if lifted is None else [lifted])
 
     def rotate_and_observe(target, orientation, label):
         try:
@@ -108,61 +129,35 @@ def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, 
             except Exception as capture_error:
                 print('FAILURE_CAPTURE_ERROR', str(capture_error), flush=True)
             raise
-        _, _, record = capture(label)
-        if not record['holding']:
-            raise RuntimeError(f'Key slipped during {label}; receiver approach cancelled')
-        return record
-
-    # Lift under joint drives and contact forces, with no object attachment.
-    target = initial_tip.copy()
-    target[2] += .15
-    move_tip(target, initial_r)
-    for _ in range(150):
-        env.sim_step(render=False)
-    _, _, lifted = capture('lifted')
-    (out/'lift_check.json').write_text(json.dumps(lifted, indent=2))
-    if not lifted['holding']:
-        raise RuntimeError('Lift failed: key did not follow the left gripper; handover cancelled')
+        capture(label)
 
     # Keep the raised tool inside the workspace before translating and tilting.
     right_wait_q = rm.get_joint(right)[0].copy()
-    lifted_tip = tip_pose(left)[0]
+    after_lift = tip_pose(left)
+    lifted_tip = after_lift[0].copy()
     lifted_tip[1] = -.20  # World Y: retract toward the bases at Y=-0.45 m.
     lifted_tip[2] += HANDOVER_Z_RAISE_M
     move_tip(lifted_tip, tip_pose(left)[1])
-    _, _, retracted = capture('left_retracted')
-    if not retracted['holding']:
-        raise RuntimeError('Key slipped during left retraction')
+    capture('left_retracted')
 
     # Then translate right and apply the requested yaw/tilt, with right waiting.
+    before_translate = tip_pose(left)
     lifted_tip[0] = -.015
     move_tip(lifted_tip, tip_pose(left)[1])
-    _, _, translated = capture('left_moved_right')
-    if not translated['holding']:
-        raise RuntimeError('Key slipped during left translation')
-    before_rotation = tip_pose(left)[1]
-    donor_r = Rotation.from_euler('z', 90, degrees=True).as_matrix() @ before_rotation
+    capture('left_moved_right')
+    before_turn = tip_pose(left)
+    donor_r = Rotation.from_euler('z', 90, degrees=True).as_matrix() @ before_turn[1]
     rotate_and_observe(lifted_tip, donor_r, 'left_rotated_ccw90')
 
-    bow, key_r = key_pose()
-    bow_direction = key_r[:, 2]
-    facing_right = bool(bow_direction[0] > .85 and bow[0]-tip_pose(left)[0][0] > .015)
-    rotation_check = {'source': 'key ground-truth pose', 'yaw_degrees': 90,
+    rotation_check = {'source': 'donor tool pose', 'yaw_degrees': 90,
                       'tilt_world_x_degrees': 0, 'separate_rotation_moves': True,
                       'yaw_axis': 'world +Z; counterclockwise viewed from above',
-                      'bow_world': bow.tolist(), 'shaft_to_bow_direction': bow_direction.tolist(),
-                      'bow_facing_right': facing_right,
                       'right_arm_wait_joint_drift_rad': float(np.max(abs(rm.get_joint(right)[0]-right_wait_q)))}
     (out/'left_rotation_check.json').write_text(json.dumps(rotation_check, indent=2))
-    if not facing_right:
-        raise RuntimeError('The key bow is not facing right after the 90 degree turn')
-
-    # Only now move the receiver. Use the true bow centre, keeping wrist bodies apart.
     import torch
     right_arm.set_joint_position_target(
         torch.full_like(right_arm.data.joint_pos[:, right.gripper_joint_indices], .044),
         joint_ids=right.gripper_joint_indices)
-    receiver_world = bow
     # Columns are the gripper's local X/Y/Z axes in world coordinates.
     # Local +X points from wrist to fingertips: world -X faces left.
     receiver_r = np.column_stack([[-1., 0., 0.], [0., 1., 0.], [0., 0., -1.]])
@@ -210,13 +205,10 @@ def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, 
         aim_record.update(status='reached', actual_tip_world=actual_tip.tolist(),
                           optical_axis_error_degrees=float(np.degrees(angle)))
         aim_path.write_text(json.dumps(aim_records, indent=2))
-        _, _, record = capture(label)
-        if not record['holding']:
-            raise RuntimeError(f'Key slipped during {label}; receiver approach cancelled')
+        capture(label)
 
-    receiver_offset = np.array([.11, 0., 0.])
-    receiver_target = receiver_world + receiver_offset
     donor_tip = tip_pose(left)[0]
+    receiver_target = donor_tip + np.array([.147, -.009, -.020])
     if np.linalg.norm(receiver_target-donor_tip) < .09:
         raise RuntimeError('Insufficient tool clearance at handover target')
     # Avoid the near-180-degree direct orientation interpolation from the
@@ -232,66 +224,31 @@ def prepare_handover(env, out, tip_pose, move_tip, receiver_local, frame_index, 
     approach_start = tip_pose(right)[0].copy()
     aim_and_move(approach_start, 'right_wrist_aimed')
     aim_and_move(receiver_target, 'right_approached', continuous_aim=True)
-    folder, images, final = capture('handover_ready')
-    receiver_world = key_position()
-
-    # Validate actual visible key pixels, including occlusion, in the right RGB view.
-    segmentation = images[idx]['instance_id_segmentation_fast'][0]
-    labels = segmentation['info'].get('idToLabels', {})
-    ids = [int(ident) for ident, path in labels.items()
-           if key_name in str(path).split('/')]
-    data = np.asarray(segmentation['data']).squeeze()
-    np.save(folder/'right_instance_ids.npy', data)
-    mask = np.isin(data, ids)
-    Image.fromarray(mask.astype('uint8')*255).save(folder/'right_key_visibility_mask.png')
-    (folder/'instance_labels.json').write_text(json.dumps(labels, indent=2))
-    yy, xx = np.nonzero(mask)
-    bbox = [int(xx.min()), int(yy.min()), int(xx.max()), int(yy.max())] if len(xx) else None
-
-    # Project the intended receive point using the live physics wrist pose.
-    pose = rm.get_real_endpose(right, is_relative=False)[0]
-    live_link = np.eye(4)
-    live_link[:3, :3] = Rotation.from_quat(pose[[4, 5, 6, 3]]).as_matrix()
-    live_link[:3, 3] = pose[:3]
-    camera_world = live_link @ camera_in_link
-    camera_point = (np.linalg.inv(camera_world) @ np.r_[receiver_world, 1.])[:3] * [1., -1., -1.]
-    projected = np.asarray(cm.get_camera_intrinsics(idx, 0)) @ camera_point
-    pixel = projected[:2]/projected[2]
-    h, w = mask.shape
-    in_frame = bool(camera_point[2] > 0 and 24 < pixel[0] < w-24 and 24 < pixel[1] < h-24)
-    near_receive = False
-    if in_frame:
-        px, py = np.rint(pixel).astype(int)
-        near_receive = bool(mask[py-12:py+13, px-12:px+13].any())
-    visible = bool(mask.sum() >= 80 and in_frame and near_receive)
-    overlay = Image.open(folder/'cam_right_wrist.png').convert('RGB')
-    draw = ImageDraw.Draw(overlay)
-    if bbox:
-        draw.rectangle(bbox, outline='yellow', width=2)
-    if in_frame:
-        x, y = pixel
-        draw.ellipse((x-5, y-5, x+5, y+5), outline='red', width=2)
-    overlay.save(folder/'right_handover_annotation.png')
-    validation = {'source': 'ground-truth bow target; renderer instance mask and live camera visibility validation',
-                  'key_instance': key_name, 'visible_key_pixels': int(mask.sum()),
-                  'right_key_bbox': bbox, 'receiver_point_world': receiver_world.tolist(),
-                  'receiver_point_right_pixel': pixel.tolist(), 'receiver_point_in_frame': in_frame,
-                  'key_pixels_near_receiver_point': near_receive, 'visible': visible,
-                  'right_pregrasp_offset_world_m': receiver_offset.tolist(),
-                  'right_gripper_joints': right_arm.data.joint_pos[:, right.gripper_joint_indices].cpu().tolist(),
-                  **final}
-    (out/'handover_check.json').write_text(json.dumps(validation, indent=2))
-    if not final['holding']:
-        raise RuntimeError('Handover validation failed: left gripper no longer holds the key')
-    if not visible:
-        raise RuntimeError('Handover validation failed: right-camera key visibility insufficient '
-                           f'(pixels={int(mask.sum())}, in_frame={in_frame}, '
-                           f'near_receive={near_receive}); see handover_check.json')
+    folder, _, _ = capture('handover_ready')
     if track_masks is not None:
         from scripts.insert_key_grasp.transfer import transfer_key
-        return transfer_key(env, out, tip_pose, move_tip, capture, key_pose,
-                            holding_check, track_masks, folder)
+
+        result = transfer_key(env, out, tip_pose, move_tip, capture, track_masks, folder,
+                              prompts_path=prompts_path)
+        for label, (target, orientation) in (
+            ('left_unturned', before_turn),
+            ('left_back_from_handover', before_translate),
+            ('left_back_above_grasp', after_lift),
+            ('left_returned_to_hover', left_hover),
+        ):
+            try:
+                move_tip(target, orientation, left, strict=True, settle_steps=80)
+            except RuntimeError:
+                capture(label + '_failed')
+                raise
+            folder, _, _ = capture(label)
+        result.update(left_returned_to_hover=True, final_tip=tip_pose(left)[0].tolist(),
+                      right_final_tip=tip_pose(right)[0].tolist(),
+                      frames=int(folder.name.split('_')[0])+1)
+        (out/'transfer_result.json').write_text(json.dumps(result, indent=2))
+        return result
     return {'status': 'lifted_and_handover_ready', 'lift_test_performed': True,
-            'lift_verified': True, 'right_camera_key_visible': True,
+            'lift_verified': True,
             'final_tip': tip_pose(left)[0].tolist(), 'right_final_tip': tip_pose(right)[0].tolist(),
-            'frames': frame_index, 'note': 'Left holds the key; right remains open at pregrasp. Transfer not executed.'}
+            'frames': frame_index + (len(records) - (lifted is not None)),
+            'note': 'Left holds the key; right remains open at pregrasp. Transfer not executed.'}

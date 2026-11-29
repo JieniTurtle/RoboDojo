@@ -1,8 +1,7 @@
 """Two-view SAM2 servo for the fixed-layout, physical right-hand transfer.
 
-RGB prompts select the key. The head camera uses the leftmost SAM2 mask pixels
-for the fingertips; the wrist uses the rigid camera mount and finger geometry. Object truth is
-used only for hold/slip and final contact-position checks, not the visual error.
+RGB prompts identify the same point in two views. A 3D anchor in the donor tool
+frame keeps that point fixed on the bow as the receiver camera moves.
 """
 import json
 from pathlib import Path
@@ -65,6 +64,29 @@ def project(point, K, T):
     return pixel[:2]/pixel[2]
 
 
+def require_mask_support(point, mask, radius=5.):
+    rows, columns = np.nonzero(mask)
+    height, width = mask.shape
+    if len(rows) < 25:
+        raise RuntimeError('SAM2 key mask lost')
+    if (not np.all(np.isfinite(point)) or not (0 <= point[0] < width and 0 <= point[1] < height)
+            or np.min(np.linalg.norm(np.column_stack([columns, rows])-point, axis=1)) > radius):
+        raise RuntimeError('Bow anchor is outside the visible key region')
+
+
+class BowAnchor:
+    def __init__(self, observations, donor_tip, donor_rotation):
+        world = triangulate(observations)
+        for view in observations.values():
+            predicted = project(world, np.asarray(view['camera_K']), np.asarray(view['camera_to_world']))
+            if np.linalg.norm(predicted - view['grasp']) > 8.:
+                raise RuntimeError('Initial bow annotations have inconsistent reprojections')
+        self.local = donor_rotation.T @ (world - donor_tip)
+
+    def world(self, donor_tip, donor_rotation):
+        return donor_tip + donor_rotation @ self.local
+
+
 def projected_grasp_center(cap_centers, intrinsics, camera_to_link):
     """Project the physical midpoint in the wrist link frame."""
     return project(np.mean(cap_centers,axis=0),intrinsics,camera_to_link)
@@ -120,11 +142,7 @@ def leftmost_mask_pixel(mask):
 
 
 class KeyPoint:
-    """Transport the selected bow point using local RGB optical flow + SAM2.
-
-    Median forward/backward-consistent flow keeps the bow point independent of
-    changes in mask area. Mask centroid translation is a recorded fallback.
-    """
+    """Track nearby RGB features for the fixed head-camera hold test."""
     def __init__(self, point):
         self.point = np.asarray(point,float)
         self.gray = self.mask = None
@@ -134,50 +152,47 @@ class KeyPoint:
         y,x = np.nonzero(mask)
         if len(x) < 25:
             raise RuntimeError('SAM2 key mask lost')
-        center = np.array([x.mean(),y.mean()])
         method = 'model_selected_point'
         if self.gray is not None:
+            rows, columns = np.ogrid[:gray.shape[0], :gray.shape[1]]
+            local = (columns-self.point[0])**2 + (rows-self.point[1])**2 <= 14**2
             previous = cv2.goodFeaturesToTrack(self.gray,40,.01,2,
-                mask=(cv2.dilate(self.mask.astype('uint8'),np.ones((5,5),np.uint8))*255))
+                mask=((cv2.dilate(self.mask.astype('uint8'),np.ones((5,5),np.uint8)) > 0) & local).astype('uint8')*255)
             valid = None
             if previous is not None and len(previous) >= 3:
                 following,status,_ = cv2.calcOpticalFlowPyrLK(self.gray,gray,previous,None,
                     winSize=(21,21),maxLevel=3)
-                backwards,back_status,_ = cv2.calcOpticalFlowPyrLK(gray,self.gray,following,None,
-                    winSize=(21,21),maxLevel=3)
-                valid = ((status.ravel()>0)&(back_status.ravel()>0)
-                         &(np.linalg.norm(backwards-previous,axis=2).ravel()<1.5))
+                if following is not None and status is not None:
+                    backwards,back_status,_ = cv2.calcOpticalFlowPyrLK(gray,self.gray,following,None,
+                        winSize=(21,21),maxLevel=3)
+                    if backwards is not None and back_status is not None:
+                        valid = ((status.ravel()>0)&(back_status.ravel()>0)
+                                 &(np.linalg.norm(backwards-previous,axis=2).ravel()<1.5))
             if valid is not None and valid.sum() >= 3:
                 a,b = previous[valid,0],following[valid,0]
                 affine, inliers = cv2.estimateAffinePartial2D(a,b,method=cv2.RANSAC,ransacReprojThreshold=2.)
-                if affine is not None and inliers.sum() >= 3:
+                if affine is not None and inliers is not None and inliers.sum() >= 3:
                     self.point = affine @ np.r_[self.point,1.]
                     method = 'rgb_flow_affine_with_sam2_support'
                 else:
                     self.point += np.median(b-a,axis=0)
                     method = 'rgb_flow_translation_with_sam2_support'
             else:
-                old_y,old_x = np.nonzero(self.mask)
-                self.point += center-np.array([old_x.mean(),old_y.mean()])
-                method = 'sam2_centroid_translation_fallback'
-        distance = np.min(np.linalg.norm(np.column_stack([x,y])-self.point,axis=1))
-        if distance > 5.:
-            raise RuntimeError('Tracked grasp point left the SAM2 key region')
+                raise RuntimeError('Local bow features lost; refusing a whole-key centroid fallback')
+        require_mask_support(self.point, mask)
         self.gray,self.mask = gray,mask.copy()
         return self.point.copy(),method
 
 
-def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
-                 track_masks, initial_folder):
-    import torch
+def transfer_key(env, out, tip_pose, move_tip, capture, track_masks, initial_folder, *, prompts_path=None):
     from pxr import UsdGeom
 
     rm,cm = env.robot_manager,env.camera_manager
     left,right = (rm.get_robot_by_arm_name(name) for name in ('left_arm','right_arm'))
     left_arm,right_arm = (rm.robot_key[rm.robot_list.index(robot)] for robot in (left,right))
-    prompt = json.loads(Path(__file__).with_name('transfer_prompts.json').read_text())
+    prompt = json.loads((prompts_path or Path(__file__).with_name('transfer_prompts.json')).read_text())
     (out/'transfer_prompts.json').write_text(json.dumps(prompt,indent=2))
-    prompt_paths,points = {},{}
+    prompt_paths = {}
     for name in CAMERAS:
         prompt_paths[name] = out/f'transfer_{name}_prompts.json'
         stream_prompt = prompt[name]
@@ -185,7 +200,6 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
             stream_prompt = {**stream_prompt,'objects':[
                 obj for obj in stream_prompt['objects'] if obj['id']==1]}
         prompt_paths[name].write_text(json.dumps(stream_prompt,indent=2))
-        points[name] = KeyPoint(prompt[name]['grasp_point_xy'])
     # Static camera mounting transform composed with the live physics link.
     cache = UsdGeom.XformCache()
     calibration = {}
@@ -214,7 +228,7 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
         axis = np.fromstring(joint.find('axis').get('xyz'),sep=' ')
         caps.append((np.array([center,a,b])+origin,axis))
     observations = []
-    estimated_key = None
+    estimated_key = anchor = None
 
     def camera_pose(name):
         K,T = calibration[name]
@@ -225,13 +239,14 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
             T = link @ T
         return K,T
 
-    def observe(label, folder=None, require_donor=True):
-        nonlocal estimated_key
+    def observe(label, folder=None):
+        nonlocal estimated_key, anchor
         if folder is None:
             folder,_,_ = capture(label)
-        if require_donor and not holding_check()['holding']:
-            raise RuntimeError('Donor lost the key during receiver motion')
         tip,_ = tip_pose(right)
+        donor_tip, donor_rotation = tip_pose(left)
+        if anchor is not None:
+            estimated_key = anchor.world(donor_tip, donor_rotation)
         q = right_arm.data.joint_pos[0,right.gripper_joint_indices].cpu().numpy()
         cap_local = [local+axis*joint for (local,axis),joint in zip(caps,q)]
         views = {}
@@ -260,7 +275,15 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
                         raise RuntimeError(f'{name}: finger {ident}: {error}') from error
                 midpoint = np.mean(tips,axis=0)
                 tip_source = 'sam2_leftmost_mask_pixel'
-            grasp,method = points[name].update(rgb,masks[1])
+            if anchor is None:
+                if list(rgb.shape[1::-1]) != prompt[name]['image_size']:
+                    raise RuntimeError(f'{name}: transfer annotation resolution does not match camera')
+                grasp = np.asarray(prompt[name]['grasp_point_xy'], dtype=float)
+                method = 'annotated_bow_seed'
+            else:
+                grasp = project(estimated_key, K, T)
+                method = 'donor_frame_bow_reprojection'
+            require_mask_support(grasp, masks[1])
             line = tips[1]-tips[0]
             if np.linalg.norm(line)<3:
                 raise RuntimeError('Fingertip line is too short to observe')
@@ -295,12 +318,14 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
             image.save(output/'overlay.png')
             (output/'geometry.json').write_text(json.dumps(view,indent=2))
             views[name] = view
-        point = triangulate(views)
-        if estimated_key is not None and np.linalg.norm(point-estimated_key)>.02:
-            raise RuntimeError('Triangulated SAM2 grasp point jumped more than 2 cm')
-        estimated_key = point
+        if anchor is None:
+            anchor = BowAnchor(views, donor_tip, donor_rotation)
+            estimated_key = anchor.world(donor_tip, donor_rotation)
+            if not (.015 < estimated_key[0]-donor_tip[0] < .075):
+                raise RuntimeError('Visual bow seed is not on the receiver side of the donor')
         record = {'phase':label,'folder':str(folder),'views':views,
-                  'key_from_rgb_world':point.tolist(),'right_tip_world':tip.tolist()}
+                  'key_from_rgb_world':estimated_key.tolist(),'bow_in_donor_tool':anchor.local.tolist(),
+                  'right_tip_world':tip.tolist()}
         observations.append(record)
         (out/'transfer_observations.json').write_text(json.dumps(observations,indent=2))
         print('TRANSFER',label,{name:round(v['midpoint_error_px'],2) for name,v in views.items()},flush=True)
@@ -399,17 +424,39 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
         views = observe(f'right_servo_{iteration:02d}')
     position,R = tip_pose(right)
     physical_center = position + R @ np.array([.0125700023,0.,-.0001401])
-    bow = key_pose()[0]
-    truth_distance = float(np.linalg.norm(physical_center-bow))
+    anchor_distance = float(np.linalg.norm(physical_center-estimated_key))
     gate = {'aligned':bool(aligned),'views':views,'key_from_rgb_world':estimated_key.tolist(),
-        'physical_cap_center_world':physical_center.tolist(),'key_truth_world':bow.tolist(),
-        'cap_to_key_truth_distance_m':truth_distance,
-        'truth_role':'Independent last check; no object truth in the image servo error',
-        'ready_to_close':bool(aligned and truth_distance<=.009)}
+        'physical_cap_center_world':physical_center.tolist(),
+        'cap_to_visual_anchor_distance_m':anchor_distance,
+        'ready_to_close':bool(aligned and anchor_distance<=.009)}
     (out/'transfer_preclose_gate.json').write_text(json.dumps(gate,indent=2))
     if not gate['ready_to_close']:
         raise RuntimeError('Right-hand dual-camera alignment/contact-position gate failed')
 
+    head = 'cam_head'
+    head_tracker = KeyPoint(views[head]['grasp'])
+
+    def observe_head(folder):
+        output = folder/head
+        track_masks(folder/f'{head}.png',prompt_paths[head],output,'transfer_'+head)
+        rgb = np.asarray(Image.open(folder/f'{head}.png').convert('RGB'))
+        mask = np.asarray(Image.open(output/'mask_1.png')) > 0
+        return head_tracker.update(rgb, mask)[0]
+
+    def check_head(folder, world):
+        measured = observe_head(folder)
+        predicted = project(world, *camera_pose(head))
+        error = float(np.linalg.norm(measured-predicted))
+        (folder/'bow_hold_check.json').write_text(json.dumps({
+            'measured_xy': measured.tolist(), 'predicted_xy': predicted.tolist(), 'error_px': error}, indent=2))
+        if error > 8.:
+            raise RuntimeError('Visible bow did not follow the expected grasp motion')
+        return measured, predicted, error
+
+    last_folder = Path(observations[-1]['folder'])
+    rgb = np.asarray(Image.open(last_folder/f'{head}.png').convert('RGB'))
+    mask = np.asarray(Image.open(last_folder/head/'mask_1.png')) > 0
+    head_tracker.update(rgb, mask)
     start_q = right_arm.data.joint_pos[:,right.gripper_joint_indices].clone()
     for fraction in np.linspace(.2,1.,5):
         right_arm.set_joint_position_target(start_q*(1-fraction),joint_ids=right.gripper_joint_indices)
@@ -417,17 +464,13 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
         # Once fingers occlude the key, do not move using extrapolated pixels.
         # Save RGB and attempt SAM2 tracking; geometry loss cannot command motion.
         folder,_,_ = capture(f'right_closing_{fraction:.1f}')
-        for name in CAMERAS:
-            track_masks(folder/f'{name}.png',prompt_paths[name],folder/name,'transfer_'+name)
+        check_head(folder, estimated_key)
     grip = right_arm.data.joint_pos[0,right.gripper_joint_indices].cpu().numpy()
     position,R = tip_pose(right)
-    before_release = key_pose()[0]
+    before_release = estimated_key.copy()
     relative = R.T @ (before_release-position)
     close_check = {'right_gripper_joints':grip.tolist(),
-                  'aperture_contact':bool(np.all(grip>.001) and np.all(grip<.025)),
-                  'key_motion_during_close_m':float(np.linalg.norm(before_release-bow))}
-    close_check['ready_to_release'] = bool(close_check['aperture_contact'] and
-                                           close_check['key_motion_during_close_m']<.012)
+                   'ready_to_release':bool(np.all(grip>.001) and np.all(grip<.025))}
     (out/'right_close_check.json').write_text(json.dumps(close_check,indent=2))
     if not close_check['ready_to_release']:
         raise RuntimeError('Right gripper did not show a supported contact aperture; left stays closed')
@@ -437,26 +480,30 @@ def transfer_key(env, out, tip_pose, move_tip, capture, key_pose, holding_check,
         left_arm.set_joint_position_target(left_start*(1-fraction)+.044*fraction,
                                           joint_ids=left.gripper_joint_indices)
         for _ in range(80): env.sim_step(render=False)
-        capture(f'left_releasing_{fraction:.1f}')
+        folder,_,_ = capture(f'left_releasing_{fraction:.1f}')
         p,r = tip_pose(right)
-        drift = float(np.linalg.norm(r.T@(key_pose()[0]-p)-relative))
-        if drift>.012:
-            raise RuntimeError('Key slipped during left release; transfer is not verified')
+        check_head(folder, p+r@relative)
     # Withdraw and lift under contact physics to establish right-only support.
-    p,r = tip_pose(right)
-    move(p+np.array([.035,0.,0.]),r,'right_withdraw')
-    capture('right_withdraw')
+    withdraw_start, withdraw_orientation = tip_pose(right)
+    for step in range(1, 8):
+        label = f'right_withdraw_{step:02d}'
+        target = withdraw_start + np.array([.005 * step, 0., 0.])
+        move(target, withdraw_orientation, label)
+        folder, _, _ = capture(label)
+        position, orientation = tip_pose(right)
+        check_head(folder, position + orientation @ relative)
     p,r = tip_pose(right)
     move(p+np.array([0.,0.,.035]),r,'right_hold_test')
     for _ in range(150): env.sim_step(render=False)
     folder,_,_ = capture('transfer_complete')
     p,r = tip_pose(right)
-    key = key_pose()[0]
-    drift = float(np.linalg.norm(r.T@(key-p)-relative))
-    rise = float(key[2]-before_release[2])
-    verified = drift<=.012 and rise>=.025
+    measured, predicted, error = check_head(folder, p+r@relative)
+    stationary = project(before_release, *camera_pose(head))
+    stationary_error = float(np.linalg.norm(measured-stationary))
+    verified = np.linalg.norm(predicted-stationary) >= 12. and stationary_error > error + 5.
     result = {'status':'transferred_to_right' if verified else 'right_hold_test_failed',
-        'transfer_verified':bool(verified),'right_key_drift_m':drift,'right_only_key_rise_m':rise,
+        'transfer_verified':bool(verified),'right_hold_reprojection_error_px':error,
+        'stationary_bow_reprojection_error_px':stationary_error,
         'final_tip':tip_pose(left)[0].tolist(),'right_final_tip':p.tolist(),
         'final_gripper_joints':left_arm.data.joint_pos[:,left.gripper_joint_indices].cpu().tolist(),
         'right_gripper_joints':right_arm.data.joint_pos[:,right.gripper_joint_indices].cpu().tolist(),

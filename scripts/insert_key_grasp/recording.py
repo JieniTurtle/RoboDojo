@@ -56,9 +56,7 @@ class ExecutionRecorder:
             return
         if phase is not None:
             self.set_phase(phase)
-        # Rendering does not advance physics. One synchronized delivery is enough
-        # with the zero-delay Kit settings already installed by run.py.
-        wait_for_latest_cameras(self.env, min_passes=1, max_passes=16)
+        wait_for_latest_cameras(self.env, min_passes=5 if self.frame_count == 0 else 1, max_passes=16)
         names = self.env.camera_manager.camera_names[0]
         images = []
         for name in ('cam_head', 'cam_left_wrist', 'cam_right_wrist'):
@@ -89,7 +87,7 @@ class ExecutionRecorder:
                 self.ffmpeg, '-hide_banner', '-loglevel', 'warning', '-y',
                 '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{canvas.width}x{canvas.height}',
                 '-r', str(self.fps), '-i', 'pipe:0', '-an', '-c:v', 'libx264',
-                '-preset', 'ultrafast', '-crf', '23', '-threads', '2',
+                '-crf', '23',
                 '-pix_fmt', 'yuv420p', '-g', str(self.fps),
                 # Completed fragments remain playable even after a hard process exit.
                 '-movflags', '+frag_keyframe+empty_moov+default_base_moof',

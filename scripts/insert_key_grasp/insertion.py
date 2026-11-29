@@ -250,10 +250,12 @@ def save_annotation(folder, annotation, yaw):
     image.save(folder / 'annotation.png')
 
 
-def insert_from_right(env, out, tip_pose, move_tip, track_masks, vlm_command, *, capture_only=False, seed=None):
+def insert_from_right(env, out, tip_pose, move_tip, track_masks, vlm_command, *, capture_only=False,
+                      seed=None, checkpoint=None):
     from pxr import UsdGeom
 
     from env.camera_manager.capture.render_sync import wait_for_latest_cameras
+    from scripts.insert_key_grasp.checkpoint import save_checkpoint
     from scripts.insert_key_grasp.insertion_base import BaseTrack
 
     output = out / 'insertion'
@@ -396,9 +398,12 @@ def insert_from_right(env, out, tip_pose, move_tip, track_masks, vlm_command, *,
         (folder / 'pose.json').write_text(json.dumps(metadata, indent=2))
         return request, metadata
 
-    def ask_model(folder, camera, terminal, axes, request, metadata, *, allow_uncertain=False):
+    def ask_model(folder, camera, terminal, axes, request, metadata, *, allow_uncertain=False,
+                  restored_annotation=None):
         source = seed / folder.name if seed is not None else None
-        if source is not None and (source / 'annotation.json').is_file():
+        if restored_annotation is not None:
+            annotation = restored_annotation
+        elif source is not None and (source / 'annotation.json').is_file():
             check_replay(json.loads((source / 'pose.json').read_text()), metadata)
             annotation = json.loads((source / 'annotation.json').read_text())
         else:
@@ -422,26 +427,38 @@ def insert_from_right(env, out, tip_pose, move_tip, track_masks, vlm_command, *,
         save_annotation(folder, annotation, yaw)
         return action, yaw, boxes, points, size
 
-    upright, _ = Rotation.align_vectors(UP[None], key_rotation[:, 2][None])
-    orientation = upright.as_matrix() @ tool_rotation
-    coarse = np.r_[slot_pos[:2] + [.012, 0.], surface + STANDOFF]
-    lift = tool.copy()
-    lift[2] = max(tool[2], surface + .025 + np.linalg.norm(terminal_offset),
-                  coarse[2] - (orientation @ terminal_offset)[2])
-    if lift[2] > tool[2] + .001:
-        move(lift, tool_rotation)
-    target = coarse - orientation @ terminal_offset
-    rotation_site = np.array([target[0], target[1] + .055, lift[2]])
-    move(rotation_site, tool_rotation)
-    move(rotation_site, orientation)
-    move(np.r_[target[:2], lift[2]], orientation)
-    move(target, orientation)
+    aligned_resume = checkpoint is not None and checkpoint['stage'] == 'pre_descent'
+    if checkpoint is None:
+        upright, _ = Rotation.align_vectors(UP[None], key_rotation[:, 2][None])
+        orientation = upright.as_matrix() @ tool_rotation
+        coarse = np.r_[slot_pos[:2] + [.012, 0.], surface + STANDOFF]
+        lift = tool.copy()
+        lift[2] = max(tool[2], surface + .025 + np.linalg.norm(terminal_offset),
+                      coarse[2] - (orientation @ terminal_offset)[2])
+        if lift[2] > tool[2] + .001:
+            move(lift, tool_rotation)
+        target = coarse - orientation @ terminal_offset
+        rotation_site = np.array([target[0], target[1] + .055, lift[2]])
+        move(rotation_site, tool_rotation)
+        move(rotation_site, orientation)
+        move(np.r_[target[:2], lift[2]], orientation)
+        move(target, orientation)
+    else:
+        orientation = tool_rotation.copy()
 
-    folder, camera, terminal, axes = capture('standoff')
+    folder, camera, terminal, axes = capture('pre_descent' if aligned_resume else 'standoff')
+    if checkpoint is not None:
+        coarse = terminal.copy()
     request, metadata = prepare_request(folder, camera, terminal, axes)
+    if checkpoint is not None:
+        check_replay(checkpoint['view'], metadata)
+    if not aligned_resume:
+        save_checkpoint(output / 'standoff_checkpoint.json', env, tip_pose, 'standoff', metadata)
     if capture_only and not vlm_command:
         return {'status': 'insertion_standoff_captured', 'insertion_verified': False}
-    action, yaw, boxes, points, size = ask_model(folder, camera, terminal, axes, request, metadata)
+    action, yaw, boxes, points, size = ask_model(
+        folder, camera, terminal, axes, request, metadata,
+        restored_annotation=checkpoint['annotation'] if aligned_resume else None)
     prompts.write_text(json.dumps({'image_size': size, 'objects': [
         {'id': 1, 'box': boxes['key'].tolist(), 'points': [points['key_anchor'].tolist()], 'labels': [1]},
         {'id': 2, 'box': boxes['hole'].tolist(), 'points': [points['hole_entry'].tolist()], 'labels': [1]},
@@ -480,14 +497,15 @@ def insert_from_right(env, out, tip_pose, move_tip, track_masks, vlm_command, *,
         action, _, boxes, points, size = review
         if action != 'keep':
             raise RuntimeError('VLM did not verify the rotated key; descent cancelled')
-    if capture_only:
-        return {'status': 'insertion_seed_captured', 'insertion_verified': False}
-
     review_hole = ray_on_z(points['hole_entry'], intrinsics, camera, surface)
     if np.linalg.norm(review_hole - hole_track.world) > .003:
         raise RuntimeError('Rotation review disagrees with the pre-rotation hole position')
     if hole_records[folder.name]['mode'] != 'base_verified':
         raise RuntimeError('Base needs a visible confirmation before approach')
+    save_checkpoint(output / 'pre_descent_checkpoint.json', env, tip_pose, 'pre_descent', metadata,
+                    json.loads((folder / 'annotation.json').read_text()))
+    if capture_only:
+        return {'status': 'insertion_seed_captured', 'insertion_verified': False}
     anchor = points['key_anchor']
     tip_seed = points['key_tip']
     anchor_reference = tip_local = None

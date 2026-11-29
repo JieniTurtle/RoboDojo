@@ -11,12 +11,44 @@ arx_x5), restoring the left-arm joint state in
 `outputs/insert_key_left_above/state.json`. The default flow grasps the upper
 shaft, lifts it by 15 cm, moves the left tool rightward to world X = -0.015 m,
 then rotates it +90 degrees about world Z (counterclockwise viewed from above).
-Only after the free round bow faces right does the right arm move, staging its
-open gripper 11 cm to the right of the true bow centre, with its wrist camera
+Only after the left arm finishes that rotation does the right arm move, staging
+its open gripper at a fixed offset from the left tool, with its wrist camera
 aimed toward the left tool reference. The default
 flow then attempts the visual right-hand transfer described below. Use
 `--stop-at-handover-ready` to stop at the previous preparation endpoint, or
 `--stop-after-close` to omit lifting and all handover stages. Insertion is opt-in.
+
+## Run the three stages separately
+
+The first boundary is saved after lift verification, before the left arm moves
+into handover position. After the right-only lift test passes, the left arm
+returns along its handover waypoints to the initial pre-grasp hover with the
+gripper open. The second boundary is saved only after that return succeeds,
+before any insertion staging. The final return frame is `left_returned_to_hover`.
+Previously saved right-hand checkpoints still contain the old left-arm pose;
+rerun stage two to generate a checkpoint with the left arm parked.
+Each output directory must be new:
+
+```bash
+bash scripts/insert_key_grasp/run.sh --stop-after-lift \
+  --output-dir outputs/insert_key_grasp/stage1_lift
+bash scripts/insert_key_grasp/run.sh \
+  --resume-checkpoint outputs/insert_key_grasp/stage1_lift/left_lifted_checkpoint.json \
+  --output-dir outputs/insert_key_grasp/stage2_transfer
+bash scripts/insert_key_grasp/resume_insert.sh \
+  outputs/insert_key_grasp/stage2_transfer/right_transferred_checkpoint.json \
+  --output-dir outputs/insert_key_grasp/stage3_insert
+```
+
+A continuous run with `--insert` also saves both boundaries as it reaches them.
+If the handover fails, the left-lift checkpoint is still available for retries.
+Resume verifies the restored grasp with the hand that holds the key at that
+boundary; it does not restore PhysX contact caches.
+
+`execution.mp4` uses the benchmark's default render settings and H.264
+encoding (`libx264`, CRF 23, `yuv420p`). The recorder defaults to 25 FPS and
+warms up the cameras before writing its first frame. Unlike benchmark episode
+videos, it keeps the three camera views and stage labels in one video.
 
 ## Right-wrist visual insertion
 
@@ -38,9 +70,31 @@ bash scripts/insert_key_grasp/run.sh --insert \
 ```
 
 The stand-alone annotator writes `annotation.png`, `annotation.json`, and
-`direction.json`. Replay re-executes the physical transfer and staging; it does
-not load a simulator snapshot. It rejects mismatched wrist views and requests a
-fresh 4141 review if it must rotate and no matching review annotation exists.
+`direction.json`. Using `--insert-seed` alone re-executes the physical transfer
+and staging. It rejects mismatched wrist views and requests a fresh 4141 review
+if it must rotate and no matching review annotation exists.
+
+### Resume without replaying the handover
+
+The insertion flow saves `insertion/standoff_checkpoint.json` before the first
+visual review and `insertion/pre_descent_checkpoint.json` after yaw and slot
+verification, before alignment/approach motion. To save and stop at the latter:
+
+```bash
+bash scripts/insert_key_grasp/run.sh --capture-insert-pose \
+  --insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_proxy' \
+  --output-dir outputs/insert_key_grasp/save_insert_pose
+bash scripts/insert_key_grasp/resume_insert.sh \
+  outputs/insert_key_grasp/save_insert_pose/insertion/pre_descent_checkpoint.json \
+  --output-dir outputs/insert_key_grasp/resumed_insert
+```
+
+An aligned checkpoint reuses its annotation and starts a fresh SAM2 tracker
+without another VLM call. To stop before any VLM call, omit `--insert-vlm-command`
+in the capture run and resume from `standoff_checkpoint.json`; that resume still
+needs visual review (or `--insert-seed` with a matching saved annotation).
+The files store joint/drive and key states, not PhysX contact caches. Resume
+rebuilds the same seed-0 scene and rejects grasp slip or a mismatched wrist view.
 To collect all annotations in the first run, supply
 `--insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_proxy'`
 to `--capture-insert-pose`. To use Ollama instead, replace `YOUR_VISION_MODEL`
@@ -242,11 +296,9 @@ and optical-axis angular errors. Right preparation moves enforce the existing
 6 mm position / 0.05 rad orientation tracking limits: a failed movement stops
 before further approach instead of continuing to a misleading visibility failure.
 
-Readiness still requires a rendered
-right-camera key mask of at least 80 pixels, the projected bow at least 24 px
-inside the image, and visible key pixels within 12 px of that projection. The
-renderer instance mask is explicitly ground-truth visibility validation, not
-a SAM2 mask or a control input. These checks do not verify an actual handoff.
+The receiver's initial camera position is a fixed offset from the left tool;
+it does not read the key pose. `--stop-at-handover-ready` captures RGB before
+checking the visual annotations or attempting the actual handoff.
 The staged paths use IK and tool clearance, not a full dual-arm collision planner.
 
 Actual transfer is implemented in `transfer.py`. `transfer_prompts.json` contains
@@ -259,7 +311,8 @@ near their tips. SAM2 initializes from these boxes and points on the first frame
 of each camera stream, then tracks the masks with temporal memory.
 These saved prompts are specific to that layout and preparation pose. Verify them
 against new handover-ready images after changing the height or wrist aiming;
-both cameras' prompts may need to be refreshed. Inspect
+both cameras' prompts may need to be refreshed. Pass a retuned JSON file with
+`--transfer-prompts PATH`. Inspect
 them with `check_transfer_prompts.py`; it runs the existing GPU SAM2 worker
 without starting the simulator and writes `outputs/insert_key_grasp/transfer_prompt_check`.
 
@@ -293,36 +346,44 @@ direction and predicted joint endpoint.
 In the head view, each fingertip is the middle foreground pixel in the leftmost
 occupied column of its entire SAM2 mask; no FK end-cap window or contour check
 is used. The wrist SAM2 stream tracks only the key during transfer, not the fingers.
-The selected key point is transported by RGB optical flow checked against its
-SAM2 mask; centroid translation is a logged fallback. Disappearing masks, an
-unsupported point, or inconsistent triangulation stop approach.
+The selected bow pixels are triangulated once and stored in the left tool
+frame. Every subsequent view reprojects that same 3D point; SAM2 checks mask
+support without changing the target. Missing support or inconsistent initial
+triangulation stops approach. There is no whole-key centroid fallback.
 
 Fine alignment uses key-minus-grasp-center errors from both cameras,
 with calibrated image Jacobians and a maximum 8 mm movement per observation.
 The head midpoint must be within 3.5 px of the key and the wrist midpoint within
 9 px; perpendicular distances must be within 3/7 px respectively and the key
-must fall inside the middle 60% of both fingertip segments. Key ground truth is
-only a separate last contact-position check (9 mm), plus donor/slip validation;
-it does not replace the image servo error. The 8 cm general tool-reference
+must fall inside the middle 60% of both fingertip segments. The 9 mm contact
+gate uses the visual anchor, not the key pose. The 8 cm general tool-reference
 clearance becomes 2.5 cm **only in receiver transfer moves**, which also enforce
 6 mm translation/0.05 rad orientation tracking checks even if preparation's
 checks have been manually disabled. This clearance is not collision planning.
 
-After both-view alignment, the right gripper closes in five increments with
-SAM2 masks saved throughout. Aperture and key drift must pass before the left
+After both-view alignment, the right gripper closes in five increments. The
+fixed head camera checks local bow motion against the expected projection;
+loss of visible features stops release. Aperture must also pass before the left
 gripper opens. No arm correction uses extrapolated points during closure.
-The receiver then withdraws 35 mm and lifts 35 mm; only a successful right-only
-hold check produces `transferred_to_right`. The key is never attached or teleported.
+The receiver then withdraws 35 mm in seven 5 mm steps. Each `right_withdraw_01`
+through `right_withdraw_07` captures a frame and updates the same local bow
+tracker in the head camera before the next move. If tracking or reprojection
+fails, the sequence stops. The receiver then lifts 35 mm; only a successful
+right-only hold check produces `transferred_to_right`. The key is never attached
+or teleported.
 `transfer_observations.json`, `right_roll_check.json`, `transfer_preclose_gate.json`,
 `right_close_check.json`, and `transfer_result.json` record these stages.
-Each transfer observation folder contains both views' masks and overlays.
+Servo observation folders contain both views' masks and overlays. Closure and
+hold-test folders log head-camera reprojection checks. Lift verification,
+checkpoint restoration, and insertion are separate stages and still use
+simulator state; this handover is not an end-to-end benchmark policy.
 The continuous `execution.mp4` includes all the new motion and release stages.
 
 Artifacts include `initial_state.json`, `visual_plan.json`, `motions.json`,
 `observations.json`, `preclose_gate.json`, per-frame RGB/masks/overlays, and
 `result.json` or `failure.txt`. Lift and handover checks are in `lift_check.json`
 and `handover_check.json`; `left_rotation_check.json` records the yaw convention,
-true bow direction, and right-arm joint drift while it waits. Post-close frames are listed in
+donor yaw command and right-arm joint drift while it waits. Post-close frames are listed in
 `handover_observations.json`. The simulator is closed when the run finishes.
 
 Generate a stage-by-stage visualization (not a real-time motion recording):

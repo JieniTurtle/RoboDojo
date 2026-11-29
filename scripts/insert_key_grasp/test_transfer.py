@@ -5,12 +5,43 @@ import cv2
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-from scripts.insert_key_grasp.transfer import (KeyPoint, leftmost_mask_pixel, project,
+from scripts.insert_key_grasp.transfer import (BowAnchor, KeyPoint, leftmost_mask_pixel, project,
     projected_grasp_center, projection_jacobian, select_roll_angles, triangulate,
-    wrist_centered_translation)
+    require_mask_support, wrist_centered_translation)
 
 
 class TransferGeometryTests(unittest.TestCase):
+    def test_bow_anchor_reprojects_after_wrist_roll_without_following_mask_centroid(self):
+        intrinsics = np.array([[300., 0., 320.], [0., 300., 240.], [0., 0., 1.]])
+        bow = np.array([.04, .02, -.6])
+        donor_tip = np.array([0., 0., -.6])
+        head_pose = np.eye(4)
+        wrist_pose = np.eye(4)
+        wrist_pose[0, 3] = .2
+        observations = {name: {'grasp': project(bow, intrinsics, camera_pose),
+                               'camera_K': intrinsics, 'camera_to_world': camera_pose}
+                        for name, camera_pose in [('head', head_pose), ('wrist', wrist_pose)]}
+        anchor = BowAnchor(observations, donor_tip, np.eye(3))
+        wrist_pose[:3, :3] = Rotation.from_euler('z', 90, degrees=True).as_matrix()
+        prediction = project(anchor.world(donor_tip, np.eye(3)), intrinsics, wrist_pose)
+        np.testing.assert_allclose(prediction, project(bow, intrinsics, wrist_pose))
+        column, row = np.rint(prediction).astype(int)
+        key_mask = np.zeros((480, 640), bool)
+        key_mask[row-4:row+5, column:column+80] = True
+        require_mask_support(prediction, key_mask)
+        key_mask[:, :column+15] = False
+        with self.assertRaisesRegex(RuntimeError, 'outside the visible key region'):
+            require_mask_support(prediction, key_mask)
+
+    def test_no_centroid_fallback_when_local_features_disappear(self):
+        frame = np.zeros((100, 100, 3), np.uint8)
+        mask = np.zeros((100, 100), bool)
+        mask[25:65, 20:70] = True
+        tracker = KeyPoint([30., 40.])
+        tracker.update(frame, mask)
+        with self.assertRaisesRegex(RuntimeError, 'Local bow features lost'):
+            tracker.update(frame, np.roll(mask, 10, axis=1))
+
     def test_roll_reverses_before_run37_joint_limit(self):
         start = 2.435848317721468
         angles = select_roll_angles(start,-3.14,3.14)

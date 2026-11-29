@@ -24,3 +24,5 @@ ignore/
 Untitled
 
 outputs
+annotation_output
+tmp_bbox
