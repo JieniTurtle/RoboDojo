@@ -5,6 +5,11 @@ import numpy as np
 from scripts.insert_key_grasp.insertion import HoleTrack, project, ray_on_z
 
 
+# A large yaw correction is executed in ~15 degree captures, and SAM2 often
+# drops the small opening for several of them while the key sweeps across it.
+HOLE_INVISIBLE_BUDGET = 8
+
+
 def transform_points(points, homography):
     result = cv2.perspectiveTransform(np.asarray(points, np.float32).reshape(-1, 1, 2), homography)
     if not np.isfinite(result).all():
@@ -32,8 +37,18 @@ def fit_base_transform(reference, current, entry):
 
 def fit_base_outline(reference_mask, base_mask, key_mask, homography, entry):
     shape = base_mask.shape
+    reference_mask = np.asarray(reference_mask, dtype=np.uint8)
     predicted_mask = cv2.warpPerspective(reference_mask, homography, shape[::-1], flags=cv2.INTER_NEAREST)
     excluded = cv2.dilate(key_mask.astype(np.uint8), np.ones((13, 13), np.uint8)) > 0
+    # The reference mask can touch the wrist image border, where the housing is
+    # clipped rather than ending. After camera motion that clipped edge lands
+    # inside the image, so it is not evidence of the real housing outline.
+    reference_border = np.zeros(shape, np.uint8)
+    reference_border[0], reference_border[-1] = reference_mask[0], reference_mask[-1]
+    reference_border[:, 0], reference_border[:, -1] = reference_mask[:, 0], reference_mask[:, -1]
+    warped_border = cv2.warpPerspective(reference_border, homography, shape[::-1],
+                                        flags=cv2.INTER_NEAREST) > 0
+    excluded |= cv2.dilate(warped_border.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
     excluded[:4] = excluded[-4:] = True
     excluded[:, :4] = excluded[:, -4:] = True
 
@@ -99,6 +114,12 @@ class BaseTrack:
         self.entry = np.asarray(entry, np.float32)
         self.references = np.asarray(references, np.float32)
         self.mask = base_mask.astype(np.uint8)
+        # The opening is rigid with the housing, so the reference hole mask
+        # carried through the base homography predicts its current image shape
+        # even while SAM2 loses it behind the rotating key.
+        self.hole_reference = hole_mask.astype(np.uint8)
+        self.expected_hole = hole_mask.copy()
+        self.invisible_frames = 0
         self.homography = np.eye(3)
         self.outline_only = False
         self.plane_corners = opening.corners
@@ -197,16 +218,32 @@ class BaseTrack:
         precision = np.count_nonzero(observed & near_expected) / max(np.count_nonzero(observed), 1)
         if precision < .7:
             raise RuntimeError('SAM2 base mask disagrees with tracked housing')
+        self.expected_hole = cv2.warpPerspective(
+            self.hole_reference, homography, self.mask.shape[::-1],
+            flags=cv2.INTER_NEAREST) > 0
         column, row = np.rint(entry).astype(int)
         covered = cv2.dilate(key_mask.astype(np.uint8), np.ones((9, 9), np.uint8))[row, column] > 0
-        if not covered:
+        # An empty SAM2 mask means the opening is not visible, not that it moved;
+        # the base homography still carries its position. SAM2 can drop a small
+        # opening while the key sweeps over it, so tolerate a short gap but not
+        # a lasting one.
+        hole_visible = np.count_nonzero(hole_mask) >= 8
+        if hole_visible:
+            self.invisible_frames = 0
+        elif not covered:
+            self.invisible_frames += 1
+        if not covered and hole_visible:
             near_hole = cv2.dilate(hole_mask.astype(np.uint8), np.ones((7, 7), np.uint8))
             if not near_hole[row, column]:
                 raise RuntimeError('Visible opening disagrees with the base-derived position')
+        elif not covered and self.invisible_frames > HOLE_INVISIBLE_BUDGET:
+            raise RuntimeError('Opening stayed invisible while the base predicted it exposed')
         self.world = world
         self.homography = homography
         self.gray = gray
         return {'mode': 'base_verified', 'usable': True, 'hole_occluded': bool(covered),
+                'hole_visible': bool(hole_visible),
+                'invisible_frames': self.invisible_frames,
                 'method': method, 'texture_failure': feature_failure,
                 'hole_world': world.tolist(), 'hole_xy': entry.tolist(),
                 'base_reference_xy': references.tolist(), 'base_feature_xy': witnesses.tolist(),

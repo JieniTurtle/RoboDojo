@@ -1,5 +1,10 @@
 # RoboDojo — Claude Code Guide
 
+## Reply Language
+
+- 始终使用用户当前提问所用的语言回复。用户用中文提问时，正文、计划、总结、提交说明一律用中文；代码、命令、路径、标识符保持原文。
+- 即使用户消息很短、或仓库内文档与工具描述都是英文，也不要切换成英文回复。
+
 ## Project Overview
 
 RoboDojo is a unified sim-and-real robotics benchmark built on NVIDIA Isaac Sim / IsaacLab. Policy evaluation runs via XPolicyLab and the shared simulation stack.

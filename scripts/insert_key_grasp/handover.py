@@ -10,6 +10,7 @@ from env.camera_manager.capture.render_sync import wait_for_latest_cameras
 
 HANDOVER_Z_RAISE_M = 0.05
 HANDOVER_APPROACH_STEP_M = 0.01
+RIGHT_KEY_CLEARANCE_M = 0.05
 
 
 def wrist_aim_orientation(receiver_tip, donor_tip, reference_r, camera_in_tool):
@@ -230,6 +231,20 @@ def prepare_handover(env, out, tip_pose, move_tip, frame_index, track_masks=None
 
         result = transfer_key(env, out, tip_pose, move_tip, capture, track_masks, folder,
                               prompts_path=prompts_path)
+        # The donor fingers are still open around the shaft. Pull the held key
+        # toward the receiver side before the donor retracts through the
+        # handover volume; otherwise the return rotation drags against the key.
+        clearance_tip, clearance_orientation = tip_pose(right)
+        try:
+            move_tip(clearance_tip + np.array([RIGHT_KEY_CLEARANCE_M, 0., 0.]),
+                     clearance_orientation, right, minimum_tool_clearance=.05,
+                     strict=True, settle_steps=80)
+        except RuntimeError:
+            capture('right_key_clearance_failed')
+            raise
+        capture('right_key_cleared')
+        result.update(right_key_clearance_m=RIGHT_KEY_CLEARANCE_M,
+                      right_clearance_tip=tip_pose(right)[0].tolist())
         for label, (target, orientation) in (
             ('left_unturned', before_turn),
             ('left_back_from_handover', before_translate),
@@ -250,5 +265,5 @@ def prepare_handover(env, out, tip_pose, move_tip, frame_index, track_masks=None
     return {'status': 'lifted_and_handover_ready', 'lift_test_performed': True,
             'lift_verified': True,
             'final_tip': tip_pose(left)[0].tolist(), 'right_final_tip': tip_pose(right)[0].tolist(),
-            'frames': frame_index + (len(records) - (lifted is not None)),
+            'frames': int(folder.name.split('_')[0]) + 1,
             'note': 'Left holds the key; right remains open at pregrasp. Transfer not executed.'}

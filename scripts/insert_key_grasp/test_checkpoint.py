@@ -58,11 +58,14 @@ class CheckpointTests(unittest.TestCase):
     def test_stage_boundaries_verify_the_current_holding_arm(self):
         reference = {'initial_key': [0., 0., .9], 'initial_relative': [0., 0., -.03]}
         for stage, arm_name, robot in (('left_lifted', 'left_arm', self.left),
-                                       ('right_transferred', 'right_arm', self.right)):
+                                       ('right_transferred', 'right_arm', self.right),
+                                       ('rotation_review', 'right_arm', self.right)):
             with self.subTest(stage=stage):
                 tip_pose = Mock(side_effect=self.tip_pose)
                 save_checkpoint(self.path, self.env, tip_pose, stage,
-                                lift_reference=reference if stage == 'left_lifted' else None)
+                                lift_reference=reference if stage == 'left_lifted' else None,
+                                rotation_decision=({'action': 'flip', 'yaw_deg': -103.}
+                                                   if stage == 'rotation_review' else None))
                 state = restore_checkpoint(self.path, self.env, tip_pose)
                 self.assertEqual(state['holding_arm'], arm_name)
                 self.assertEqual(state['lift_reference'], reference if stage == 'left_lifted' else None)
@@ -71,5 +74,11 @@ class CheckpointTests(unittest.TestCase):
     def test_left_lift_requires_a_reference(self):
         save_checkpoint(self.path, self.env, self.tip_pose, 'left_lifted')
         with self.assertRaisesRegex(ValueError, 'valid lift reference'):
+            restore_checkpoint(self.path, self.env, self.tip_pose)
+        self.env.sim_step.assert_not_called()
+
+    def test_rotation_review_requires_the_initial_decision(self):
+        save_checkpoint(self.path, self.env, self.tip_pose, 'rotation_review')
+        with self.assertRaisesRegex(ValueError, 'rotation decision'):
             restore_checkpoint(self.path, self.env, self.tip_pose)
         self.env.sim_step.assert_not_called()

@@ -11,9 +11,27 @@ parser.add_argument('--stop-after-lift', action='store_true', help='Save the ver
 parser.add_argument('--stop-at-handover-ready', action='store_true', help='Stop before the right-hand visual transfer')
 parser.add_argument('--transfer-prompts', type=Path, help='Override the two-view RGB bow annotations')
 parser.add_argument('--insert', action='store_true', help='Continue verified transfer into visual insertion')
+parser.add_argument('--stop-after-insert-rotation', action='store_true',
+                    help='Stop after rotation, before the rotation-review VLM call')
+parser.add_argument('--insert-offset-first', action='store_true',
+                    help='Deprecated: offsetting before the annotation is now the default')
+parser.add_argument('--insert-annotate-first', action='store_true',
+                    help='Annotate on the wide standoff and offset afterwards instead')
+parser.add_argument('--insert-simple', action='store_true',
+                    help='Descend on the mask tops only; no orientation or housing checks')
+parser.add_argument('--insert-mask-source', type=Path,
+                    help='Reuse saved SAM2 masks from this frame or run instead of the VLM')
+parser.add_argument('--insert-flip', action='store_true',
+                    help='Force the 180 degree end swap instead of deciding it from the masks')
+parser.add_argument('--insert-top-margin', type=float, default=4.,
+                    help='Aim this many pixels below the opening top in simple mode (default: 4)')
+parser.add_argument('--insert-target', choices=('mixed', 'center', 'top'), default='mixed',
+                    help='Simple-mode aim: mixed (round end x, top y; default), centre, or top edge')
 parser.add_argument('--capture-insert-pose', action='store_true', help='Stage and save insertion observations without descending')
 parser.add_argument('--insert-seed', type=Path, help='Reuse annotations from a previous insertion output directory')
-parser.add_argument('--insert-vlm-command', help='Override the default 4141 GPT-6 Astra vision command')
+parser.add_argument('--insert-annotation', type=Path,
+                    help='Reuse a saved insertion annotation file or frame folder for the standoff')
+parser.add_argument('--insert-vlm-command', help='Override the default DeepSeek-V4.1-Flash vision command')
 parser.add_argument('--resume-checkpoint', type=Path, help='Restore a saved stage checkpoint')
 parser.add_argument('--no-video', action='store_true', help='Disable continuous execution recording')
 parser.add_argument('--video-fps', type=int, choices=(10,25,50), default=25,
@@ -26,6 +44,24 @@ if args.insert and args.capture_insert_pose:
     parser.error('Choose either --insert or --capture-insert-pose')
 if args.insert_seed and not args.insert:
     parser.error('--insert-seed requires --insert')
+if args.insert_annotation and not (args.insert or args.capture_insert_pose):
+    parser.error('--insert-annotation requires an insertion stage')
+if args.insert_annotation and not args.insert_annotation.exists():
+    parser.error('--insert-annotation requires an existing file or folder')
+if args.stop_after_insert_rotation and not args.insert:
+    parser.error('--stop-after-insert-rotation requires --insert')
+if args.insert_offset_first and not (args.insert or args.capture_insert_pose):
+    parser.error('--insert-offset-first requires an insertion stage')
+if args.insert_simple and not args.insert:
+    parser.error('--insert-simple requires --insert')
+if args.insert_mask_source and not args.insert_mask_source.exists():
+    parser.error('--insert-mask-source requires an existing frame folder or run')
+if args.insert_mask_source and not args.insert:
+    parser.error('--insert-mask-source requires --insert')
+if args.insert_flip and not args.insert:
+    parser.error('--insert-flip requires --insert')
+if args.insert_top_margin < 0:
+    parser.error('--insert-top-margin must not be negative')
 if args.resume_checkpoint and not args.resume_checkpoint.is_file():
     parser.error('--resume-checkpoint requires an existing checkpoint file')
 if args.transfer_prompts and not args.transfer_prompts.is_file():
@@ -40,7 +76,10 @@ from env.camera_manager.capture.render_sync import add_zero_delay_kit_args
 add_zero_delay_kit_args(args)
 app = AppLauncher(args).app
 import faulthandler
-faulthandler.dump_traceback_later(90, repeat=True)
+# A single dump is enough to locate a hang. Repeating it every 90 s has
+# segfaulted the native process while PhysX was in a contact step, so keep
+# this watchdog one-shot.
+faulthandler.dump_traceback_later(90, repeat=False)
 worker = None
 recorder = None
 try:
@@ -117,7 +156,6 @@ try:
     import os
     import subprocess
     import selectors
-    import time
     out = Path(args.output_dir).resolve()
     out.mkdir(parents=True, exist_ok=False)
     table_z = float(cfg.scene.Table.default_pos[2] + cfg.scene.Table.scale[2]/2)
@@ -147,8 +185,10 @@ try:
         checkpoint = restore_checkpoint(args.resume_checkpoint, env, tip_pose)
         if checkpoint['stage'] != 'left_lifted' and not (args.insert or args.capture_insert_pose):
             raise ValueError('A right-hand checkpoint requires --insert or --capture-insert-pose')
-        if checkpoint['stage'] in ('standoff', 'pre_descent') and not args.insert:
+        if checkpoint['stage'] in ('standoff', 'rotation_review', 'pre_descent') and not args.insert:
             raise ValueError('Resuming an insertion-stage checkpoint requires --insert')
+        if checkpoint['stage'] == 'rotation_review' and args.stop_after_insert_rotation:
+            raise ValueError('This checkpoint is already at the pre-review boundary')
         saved = str(args.resume_checkpoint.resolve())
         initial_phase = 'restored_' + checkpoint['stage']
         start_tip, _ = tip_pose(rm.get_robot_by_arm_name(HOLDING_ARM[checkpoint['stage']]))
@@ -415,10 +455,18 @@ try:
         if not result.get('transfer_verified'):
             raise RuntimeError('Insertion requires a verified right-only grasp')
         insertion_checkpoint = (checkpoint if checkpoint and checkpoint['stage'] in
-                                ('standoff', 'pre_descent') else None)
+                                ('standoff', 'rotation_review', 'pre_descent') else None)
         result.update(insert_from_right(env, out, tip_pose, move_tip, transfer_masks,
                                       args.insert_vlm_command, capture_only=args.capture_insert_pose,
-                                      seed=args.insert_seed, checkpoint=insertion_checkpoint))
+                                      seed=args.insert_seed, checkpoint=insertion_checkpoint,
+                                      stop_after_rotation=args.stop_after_insert_rotation,
+                                      annotation_path=args.insert_annotation,
+                                      offset_first=not args.insert_annotate_first,
+                                      simple=args.insert_simple,
+                                      mask_source=args.insert_mask_source,
+                                      force_flip=args.insert_flip,
+                                      top_margin_px=args.insert_top_margin,
+                                      target_mode=args.insert_target))
     (out/'result.json').write_text(json.dumps(result,indent=2))
     print('GRASP_FLOW_COMPLETE',result,flush=True)
     if recorder is not None: recorder.close('completed')

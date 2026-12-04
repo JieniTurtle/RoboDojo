@@ -9,8 +9,10 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from scripts.insert_key_grasp.insertion import project, validate_annotation
-from scripts.insert_key_grasp.insertion_base import BaseTrack, fit_base_outline, fit_base_transform, transform_points
-from scripts.insert_key_grasp.insertion_vlm_proxy import annotate
+from scripts.insert_key_grasp.insertion_base import (
+    HOLE_INVISIBLE_BUDGET, BaseTrack, fit_base_outline, fit_base_transform, transform_points,
+)
+from scripts.insert_key_grasp.insertion_vlm_deepseek import annotate
 
 
 class BaseTrackingTests(unittest.TestCase):
@@ -122,6 +124,18 @@ class BaseTrackingTests(unittest.TestCase):
         self.assertLess(residual, 1.5)
         self.assertGreater(np.linalg.norm(witnesses - [120, 90], axis=1).min(), 60)
 
+    def test_clipped_reference_border_is_not_matched_after_motion(self):
+        reference = np.zeros((180, 240), np.uint8)
+        cv2.circle(reference, (120, 40), 65, 1, -1)   # housing clipped at the top
+        observed = np.zeros_like(reference)
+        cv2.circle(observed, (120, 55), 65, 1, -1)
+        homography = np.array([[1., 0., 0.], [0., 1., 15.], [0., 0., 1.]])
+        fitted, witnesses, residual = fit_base_outline(
+            reference, observed > 0, np.zeros_like(observed, bool), homography, [120, 40])
+        np.testing.assert_allclose(transform_points([[120, 40]], fitted), [[120, 55]], atol=.1)
+        self.assertGreater(len(witnesses), 80)
+        self.assertLess(residual, 1.5)
+
     def test_visible_base_can_support_long_slit_occlusion(self):
         tracker, rgb, base, hole, camera = self.scene()
         key = np.zeros_like(hole)
@@ -132,10 +146,35 @@ class BaseTrackingTests(unittest.TestCase):
             self.assertTrue(record['usable'])
             self.assertTrue(record['hole_occluded'])
 
-    def test_missing_visible_slit_disagrees_with_base(self):
+    def test_missing_visible_slit_is_tolerated_briefly(self):
         tracker, rgb, base, hole, camera = self.scene()
-        with self.assertRaisesRegex(RuntimeError, 'Visible opening disagrees'):
+        # SAM2 can drop the small opening while the key sweeps over it; the base
+        # homography still carries its position, so a short gap must not abort.
+        record = tracker.update(rgb, base, np.zeros_like(hole), np.zeros_like(hole), camera)
+        self.assertTrue(record['usable'])
+        self.assertFalse(record['hole_visible'])
+        self.assertEqual(record['invisible_frames'], 1)
+
+    def test_missing_visible_slit_is_bounded(self):
+        tracker, rgb, base, hole, camera = self.scene()
+        for _ in range(HOLE_INVISIBLE_BUDGET):
             tracker.update(rgb, base, np.zeros_like(hole), np.zeros_like(hole), camera)
+        with self.assertRaisesRegex(RuntimeError, 'stayed invisible'):
+            tracker.update(rgb, base, np.zeros_like(hole), np.zeros_like(hole), camera)
+
+    def test_base_carries_the_opening_shape_while_sam2_loses_it(self):
+        tracker, rgb, base, hole, camera = self.scene()
+        camera[0, 3] += .004
+        homography = np.array([[1., 0, -6], [0, 1, 0], [0, 0, 1]])
+        def warp(value):
+            return cv2.warpPerspective(value.astype(np.uint8), homography, (240, 180))
+        before = tracker.expected_hole.copy()
+        tracker.update(warp(rgb), warp(base) > 0, np.zeros_like(hole), np.zeros_like(hole), camera)
+        moved = tracker.expected_hole
+        self.assertGreater(np.count_nonzero(moved), 0)
+        before_xy = np.column_stack(np.nonzero(before))[:, ::-1].mean(0)
+        moved_xy = np.column_stack(np.nonzero(moved))[:, ::-1].mean(0)
+        np.testing.assert_allclose(moved_xy - before_xy, [-6., 0.], atol=.6)
 
     def test_degenerate_or_one_sided_features_are_rejected(self):
         reference = np.array([[column, row] for row in (10, 20, 30) for column in (10, 20, 30)], np.float32)
@@ -165,19 +204,24 @@ class BaseTrackingTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'Malformed'):
             validate_annotation(annotation, (64, 64), require_base=True)
 
-    def test_proxy_does_not_send_head_even_for_legacy_request(self):
+    def test_annotator_uses_the_deepseek_harness_interface(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / 'wrist.png'
             path.write_bytes(b'fake image for payload inspection')
             request = {'image_size': [640, 480], 'instruction': 'test', 'wrist_image': str(path),
                        'guide_image': str(path), 'head_image': '/nonexistent/head.png'}
-            with patch('scripts.insert_key_grasp.insertion_vlm_proxy.urlopen') as mocked:
+            with patch('scripts.insert_key_grasp.insertion_vlm_deepseek.urlopen') as mocked:
                 mocked.return_value.__enter__.return_value.read.return_value = json.dumps({
-                    'output': [{'type': 'message', 'content': [{'type': 'output_text', 'text': '{}'}]}]})
-                annotate(request, 'http://localhost:4141/v1')
-                payload = json.loads(mocked.call_args.args[0].data)
-            content = payload['input'][0]['content']
-            self.assertEqual(sum(part['type'] == 'input_image' for part in content), 2)
+                    'choices': [{'message': {'content': '```json\n{"action": "keep"}\n```'}}]}).encode()
+                self.assertEqual(annotate(request, 'https://example.invalid/v1', api_key='test-key'),
+                                 {'action': 'keep'})
+                call = mocked.call_args.args[0]
+            payload = json.loads(call.data)
+            self.assertEqual(payload['model'], 'DeepSeek-V4.1-Flash')
+            self.assertEqual(call.full_url, 'https://example.invalid/v1/chat/completions')
+            self.assertEqual(call.get_header('Authorization'), 'Bearer test-key')
+            content = payload['messages'][0]['content']
+            self.assertEqual(sum(part['type'] == 'image_url' for part in content), 2)
             self.assertNotIn('head_image', json.dumps(payload))
 
 

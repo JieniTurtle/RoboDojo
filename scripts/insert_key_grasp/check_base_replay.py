@@ -11,14 +11,15 @@ from PIL import Image, ImageDraw
 
 from scripts.insert_key_grasp.insertion import VLM_INSTRUCTION, validate_annotation
 from scripts.insert_key_grasp.insertion_base import BaseTrack
-from scripts.insert_key_grasp.insertion_vlm_proxy import annotate
+from scripts.insert_key_grasp.insertion_vlm_deepseek import DEFAULT_ENDPOINT, annotate
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('source', type=Path, help='Existing insertion directory with hole_tracking.json')
     parser.add_argument('output', type=Path, help='New diagnostic output directory')
-    parser.add_argument('--endpoint', default='http://127.0.0.1:4141/v1')
+    parser.add_argument('--endpoint', default=DEFAULT_ENDPOINT,
+                        help='OpenAI-compatible endpoint shared with the DeepSeek Harness')
     parser.add_argument('--annotation', type=Path, help='Reuse a replay annotation for the identical source image')
     args = parser.parse_args()
     source, output = args.source.resolve(), args.output.resolve()

@@ -8,7 +8,8 @@ from scipy.spatial.transform import Rotation
 
 
 HOLDING_ARM = {'left_lifted': 'left_arm', 'right_transferred': 'right_arm',
-               'standoff': 'right_arm', 'pre_descent': 'right_arm'}
+               'standoff': 'right_arm', 'rotation_review': 'right_arm',
+               'pre_descent': 'right_arm'}
 
 
 def _array(value):
@@ -41,7 +42,8 @@ def _grasp(env, tip_pose, arm_name):
     return key, rotation.T @ (key - tool), rotation.T @ key_rotation
 
 
-def save_checkpoint(path, env, tip_pose, stage, view=None, annotation=None, *, lift_reference=None):
+def save_checkpoint(path, env, tip_pose, stage, view=None, annotation=None, *, lift_reference=None,
+                    rotation_decision=None):
     key_name, slot_name, key, slot_pose = _objects(env)
     translation, orientation = key.get_local_pose()
     arm_name = HOLDING_ARM[stage]
@@ -62,6 +64,7 @@ def save_checkpoint(path, env, tip_pose, stage, view=None, annotation=None, *, l
                 'world': world.tolist(), 'grip_offset': offset.tolist(), 'grip_rotation': rotation.tolist()},
         'slot': {'name': slot_name, 'pose': slot_pose.tolist()},
         'view': view, 'annotation': annotation, 'lift_reference': lift_reference,
+        'rotation': rotation_decision,
     }
     temporary = path.with_suffix('.tmp')
     temporary.write_text(json.dumps(state, indent=2, allow_nan=False))
@@ -85,6 +88,12 @@ def restore_checkpoint(path, env, tip_pose):
                 raise ValueError('Left-lift checkpoint lacks a valid lift reference')
     if state['stage'] == 'pre_descent' and (state.get('annotation') or {}).get('action') != 'keep':
         raise ValueError('Pre-descent checkpoint lacks a verified annotation')
+    if state['stage'] == 'rotation_review':
+        decision = state.get('rotation') or {}
+        yaw = _array(decision.get('yaw_deg'))
+        if (decision.get('action') not in ('align', 'flip') or yaw.shape != () or
+                not np.isfinite(yaw)):
+            raise ValueError('Rotation-review checkpoint lacks the initial rotation decision')
     key_name, slot_name, key, slot_pose = _objects(env)
     saved_key, saved_slot = state['key'], state['slot']
     if (key_name != saved_key['name'] or slot_name != saved_slot['name'] or

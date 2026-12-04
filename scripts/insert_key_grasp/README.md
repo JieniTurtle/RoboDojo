@@ -37,6 +37,10 @@ bash scripts/insert_key_grasp/run.sh \
   --output-dir outputs/insert_key_grasp/stage2_transfer
 bash scripts/insert_key_grasp/resume_insert.sh \
   outputs/insert_key_grasp/stage2_transfer/right_transferred_checkpoint.json \
+  --output-dir outputs/insert_key_grasp/stage3_rotation \
+  --stop-after-insert-rotation
+bash scripts/insert_key_grasp/resume_insert.sh \
+  outputs/insert_key_grasp/stage3_rotation/insertion/rotation_review_checkpoint.json \
   --output-dir outputs/insert_key_grasp/stage3_insert
 ```
 
@@ -55,24 +59,74 @@ videos, it keeps the three camera views and stage labels in one video.
 After a verified right-only hold, `--insert` turns the gripped key tip-down and
 stages it about 45 mm above the slot before asking a vision model whether to
 keep the current yaw, align to the slit, or use the opposite orientation. If
-it rotates, it requests a second visual confirmation before descent. Example
-of collecting the first pose and running GPT-6 Astra through the local 4141
-Responses proxy, then replaying the annotation in a second run:
+it rotates, it requests a second visual confirmation before descent. The
+default annotator is DeepSeek-V4.1-Flash through the same OpenAI-compatible
+endpoint the DeepSeek Harness uses (`https://agi.tongji.edu.cn/v1`, credential
+`TONGJI_API_KEY` from the harness store or the environment). Example of
+collecting the first pose and annotating it, then replaying the annotation in
+a second run:
 
 ```bash
 bash scripts/insert_key_grasp/run.sh --capture-insert-pose \
-  --output-dir outputs/insert_key_grasp/astra_round1
-python3 -m scripts.insert_key_grasp.insertion_vlm_proxy \
-  outputs/insert_key_grasp/astra_round1/insertion/000_standoff
+  --output-dir outputs/insert_key_grasp/deepseek_round1
+python3 -m scripts.insert_key_grasp.insertion_vlm_deepseek \
+  outputs/insert_key_grasp/deepseek_round1/insertion/000_standoff
 bash scripts/insert_key_grasp/run.sh --insert \
-  --insert-seed outputs/insert_key_grasp/astra_round1/insertion \
-  --output-dir outputs/insert_key_grasp/astra_round2
+  --insert-seed outputs/insert_key_grasp/deepseek_round1/insertion \
+  --output-dir outputs/insert_key_grasp/deepseek_round2
 ```
 
 The stand-alone annotator writes `annotation.png`, `annotation.json`, and
 `direction.json`. Using `--insert-seed` alone re-executes the physical transfer
-and staging. It rejects mismatched wrist views and requests a fresh 4141 review
-if it must rotate and no matching review annotation exists.
+and staging. It rejects mismatched wrist views and requests a fresh DeepSeek
+review if it must rotate and no matching review annotation exists.
+
+Endpoint latency dominates this stage, so two shortcuts exist. `--thinking off`
+on the annotator disables the model's reasoning trace and usually turns a
+ten-minute call into a short one:
+
+```bash
+bash scripts/insert_key_grasp/run.sh --insert \
+  --insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_deepseek --thinking off' \
+  --output-dir outputs/insert_key_grasp/fast_insert
+```
+
+`--insert-annotation PATH` reuses an already saved annotation (a frame folder or
+a file such as `vlm_response.txt`) for the standoff instead of calling the model
+again. The reuse is recorded in `vlm_reuse.json` with the landmark drift against
+the annotated view and is refused above 30 px. It applies to the standoff only;
+a rotation review still asks the model, since that frame is captured after the
+rotation. Reusing is safe for the angle because the yaw now comes from the
+tracked mask, but the SAM2 seed boxes still assume a similar view.
+
+At the initial standoff the key can hide the slit completely. When the model
+answers `uncertain`, or its annotation fails the geometry checks, the wrist
+first moves up to 20 mm toward the image-down direction (the camera axis that
+pushes static scene points toward the top of the wrist image), keeping the held
+key in place while the slot rises above it. It re-captures, overwrites
+`standoff_checkpoint.json` with the new pose and view, and asks again, for at
+most two offsets. The offsets, projected slot rise and the reason for each
+retry are saved in `insertion/clear_view.json`; the run stops only after the
+last offset still fails. `--thinking off` on the annotator disables the model's
+reasoning trace for faster debugging.
+
+That same image-down offset is applied once to a fresh standoff **before** the
+annotation, right after staging: the held key moves with the camera, so the
+stationary opening rises clear of it and the opening mask is not hidden behind
+the key when SAM2 is seeded and measured. The applied shift, the projected slot
+rise (typically ~45 px at the default 20 mm step) and the resulting frame are
+written to `insertion/pre_rotation_offset.json`. Because the base then fills
+more of the view, the model often returns a full-frame `base_box`; that is
+harmless, since housing tracking degrades to `sam2_only` instead of aborting.
+`--insert-annotate-first` restores the previous order (annotate on the wide
+standoff, offset afterwards).
+
+An opening box that sits entirely inside the key box's horizontal span is
+treated as the dark key tip in front of the slit, not as the slit, and triggers
+the same clear-view offset. After the initial yaw rotation the model reviews
+the key again; if that review asks for another yaw instead of `keep`, one
+bounded correction is applied from the review's own annotation and a fresh
+review must return `keep` before descent. A second disagreement still stops.
 
 ### Resume without replaying the handover
 
@@ -82,7 +136,7 @@ verification, before alignment/approach motion. To save and stop at the latter:
 
 ```bash
 bash scripts/insert_key_grasp/run.sh --capture-insert-pose \
-  --insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_proxy' \
+  --insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_deepseek' \
   --output-dir outputs/insert_key_grasp/save_insert_pose
 bash scripts/insert_key_grasp/resume_insert.sh \
   outputs/insert_key_grasp/save_insert_pose/insertion/pre_descent_checkpoint.json \
@@ -94,9 +148,19 @@ without another VLM call. To stop before any VLM call, omit `--insert-vlm-comman
 in the capture run and resume from `standoff_checkpoint.json`; that resume still
 needs visual review (or `--insert-seed` with a matching saved annotation).
 The files store joint/drive and key states, not PhysX contact caches. Resume
-rebuilds the same seed-0 scene and rejects grasp slip or a mismatched wrist view.
+rebuilds the same seed-0 scene and rejects grasp slip. A standoff resume captures
+and annotates a fresh view; a pre-descent resume also rejects a wrist view that
+no longer matches its reused annotation.
+To split the third stage immediately before the post-rotation VLM review, use
+`--stop-after-insert-rotation` as shown above. The first half performs the initial
+annotation and physical rotation, captures `rotation_review`, and saves
+`rotation_review_checkpoint.json` without calling the review model. Resuming that
+checkpoint performs the review and starts a fresh SAM2 tracker from the accepted
+review image; it does not repeat the initial annotation or physical rotation. If
+the initial annotation is already `keep`, no rotation review is needed and the
+first half instead stops with the usual verified `pre_descent_checkpoint.json`.
 To collect all annotations in the first run, supply
-`--insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_proxy'`
+`--insert-vlm-command 'python3 -m scripts.insert_key_grasp.insertion_vlm_deepseek'`
 to `--capture-insert-pose`. To use Ollama instead, replace `YOUR_VISION_MODEL`
 with an installed vision-capable model:
 
@@ -109,12 +173,13 @@ bash scripts/insert_key_grasp/run.sh --insert \
 A custom `--insert-vlm-command` receives one JSON request on stdin with
 `instruction`, `image_size`, and the absolute `wrist_image` and
 `guide_image` paths. It must return only the JSON response specified in
-`instruction`, in native wrist-image pixels. `uncertain` or invalid geometry
-stops the stage. No backend is contacted in the default transfer-only run.
+`instruction`, in native wrist-image pixels. `uncertain` or invalid geometry at
+the standoff triggers the clear-view offsets above; elsewhere it stops the
+stage. No backend is contacted in the default transfer-only run.
 
 The insertion controller uses **only the right wrist**, not head-camera evidence.
 The earlier handover still uses its existing two-camera checks; video still
-includes all three views for inspection. Astra annotates `base_box` around the
+includes all three views for inspection. The annotator marks `base_box` around the
 entire slot housing and two widely separated `base_points` on its top surface,
 in addition to the key, slit, entry and slit-axis annotations. Old insertion
 seeds without these base fields must be reannotated in a matching fresh view.
@@ -122,6 +187,53 @@ seeds without these base fields must be reannotated in a matching fresh view.
 The controller starts a separate SAM2 stream for the exposed key, slit and base
 at the first annotated standoff, before yaw rotation. It tracks every rotation
 step, review view, approach and insertion step without resetting that stream.
+Housing tracking is an accuracy aid, not a requirement: when the base mask
+cannot be initialized (for example the model returns a full-frame `base_box`),
+the stage logs `INSERT_BASE_TRACK_SKIPPED`, writes `insertion/base_track.json`,
+and follows the segmented opening alone (`mode: sam2_only`). In that mode the
+opening entry is the mask centroid projected onto the slot plane, the review
+skips the base-position cross-check, and the run stops as soon as SAM2 loses the
+opening, because no housing prediction is available to carry it.
+
+`--insert-simple` replaces the whole orientation stage with a single servo: no
+axis measurement, no rotation, no review, no housing track. It repeatedly aligns
+the key mask's topmost pixel with the opening mask's topmost pixel in the slot
+plane, then descends 4 mm vertically, up to 24 steps or 26 mm below the surface.
+If SAM2 loses either mask it skips the lateral correction and keeps descending,
+which is the intended behaviour when the slit is occluded. Per-step depth, mask
+pixel counts, both tops and the applied offset go to `insertion/simple_insert.json`.
+Because the key occludes the opening on the way down, the opening's top is
+averaged over the last `5` measurements (taken in the slot plane, so camera
+motion between steps does not bias the filter) and the target sits
+`--insert-top-margin` pixels (default `4`) below it, so the tip enters the
+opening instead of grazing its edge. A run of more than five frames without the
+opening stops correcting and keeps descending.
+Aiming at the top edge is biased laterally, because the opening is elongated and
+its topmost row is one extreme of the slot. The default `--insert-target mixed`
+therefore takes the lateral aim from the centre of the largest inscribed disc
+(the round end a key actually enters) while keeping the vertical aim relative to
+the top edge; the disc centre itself sits ~31 px lower and would dive.
+`center` and `top` aim at both coordinates from one feature. The key's own aim
+point is the centroid of its top five rows rather than a single row's median.
+The key's aim point is also projected onto a plane at the tip's own height, not
+onto the slot plane: at a ~45 mm standoff the parallax between those two planes
+is about 16 mm, which otherwise shows up as a constant lateral offset after
+insertion.
+While `depth_m < 0` the tip is still above the slot plane, so the stage descends
+straight down without any lateral correction and only starts trimming once the
+tip reaches the plane; per-step records carry `descend_only` for that.
+The rigid-grasp tolerance is also relaxed in this mode (`10 mm` / `20 deg`
+instead of `2.5 mm` / `6 deg`): driving the key into the slot deflects it past
+the alignment-stage limit, which aborted a run at 6.9 deg just above the plane.
+It is meant to run as stage 3B from the stage 3A boundary, e.g.
+`resume_insert.sh .../rotation_review_checkpoint.json --insert-simple`: that
+boundary stops before its review annotation, so the simple path annotates the
+rotated view once to seed SAM2 and then descends without any further check.
+Pass `--insert-mask-source` to drop that call too: it rebuilds the SAM2 prompts
+from a frame's saved `mask_1`/`mask_2` (bounding box plus a centroid point)
+instead of asking the model. The argument accepts a frame folder or a whole run
+directory, in which case the latest frame containing masks is used. Stage 3B
+restores the same pose as 3A's last frame, so those boxes apply directly.
 The initial slit mask must support the annotated entry and both axis endpoints
 and must not overlap the key substantially. The two base points and entry are
 stored in the initial image. Two points alone cannot determine a general
@@ -149,6 +261,9 @@ the tracker instead warps the initial base outline with calibrated camera/plane
 geometry and fits a small image translation from the current SAM2 outer contour.
 Only actual contour pixels close to the housing's convex envelope are matched;
 slit/occluder notches are excluded, and filled-in hull pixels are never evidence.
+Reference-mask pixels on the wrist-image border are also excluded: the housing
+can be clipped there, and after camera motion that clipped edge lands inside
+the image and would otherwise be compared against a real contour.
 It requires at least 80 boundary samples, >=75% bidirectional contour support
 within 3 px, median forward error <=1.5 px, and visible contour support surrounding
 the inferred opening. The same 2 mm world-drift and visible-slit checks still
@@ -184,8 +299,8 @@ python -m scripts.insert_key_grasp.check_base_replay \
 ```
 
 The output directory must be new. This requests fresh base landmarks through
-4141, runs GPU SAM2 on the saved wrist sequence and uses its recorded camera
-poses. `records.json` and per-frame `base_tracking.png` report the checks.
+the DeepSeek endpoint, runs GPU SAM2 on the saved wrist sequence and uses its
+recorded camera poses. `records.json` and per-frame `base_tracking.png` report the checks.
 Passing replay validates image tracking only, not insertion or new robot moves.
 
 Continuous video recording is enabled by default. `execution.mp4` shows the head,
@@ -370,7 +485,11 @@ through `right_withdraw_07` captures a frame and updates the same local bow
 tracker in the head camera before the next move. If tracking or reprojection
 fails, the sequence stops. The receiver then lifts 35 mm; only a successful
 right-only hold check produces `transferred_to_right`. The key is never attached
-or teleported.
+or teleported. Before the donor returns, the receiver moves another 50 mm toward
+world +X (`RIGHT_KEY_CLEARANCE_M` in `handover.py`) so the still-open donor
+fingers cannot drag against the held key during their return rotation; the
+clearance pose is captured as `right_key_cleared` and recorded in the transfer
+result.
 `transfer_observations.json`, `right_roll_check.json`, `transfer_preclose_gate.json`,
 `right_close_check.json`, and `transfer_result.json` record these stages.
 Servo observation folders contain both views' masks and overlays. Closure and
@@ -409,3 +528,30 @@ gripper center. Recompute these measurements using:
 ```bash
 python scripts/insert_key_grasp/measure_tip_offsets.py outputs/insert_key_grasp/run03
 ```
+
+## Initial-bbox model comparison
+
+`vlm_bbox_benchmark.py` sends every stage that produces first-frame SAM2 boxes
+to the three vision models configured for the Tongji provider in the DeepSeek
+Harness profile. It reads the model ids from
+`$DSH_PROFILE_DIR/cordis.patch.yml` (fallback
+`~/.dsh/profiles/web/cordis.patch.yml`) and the `TONGJI_API_KEY` credential from
+the harness store. Covered stages: grasp initialization (left wrist), handover
+head and right wrist, insertion standoff, and the post-rotation review. The
+grasp/handover stages normally reuse the saved `prompts.json` /
+`transfer_prompts.json`; the benchmark asks each model to regenerate those
+initial boxes with an equivalent instruction. The insertion stages reuse
+`VLM_INSTRUCTION`.
+
+```bash
+python3 scripts/insert_key_grasp/vlm_bbox_benchmark.py
+python3 scripts/insert_key_grasp/vlm_bbox_benchmark.py --stages insertion_standoff \
+  --models Kimi-K3.1-Pro,GLM-5.3-Flash
+```
+
+Each call is timed serially. A timestamped run folder under
+`outputs/insert_key_grasp/vlm_bbox_benchmark/` holds `results.json` (raw reply,
+parsed boxes, usage and elapsed time), `summary.csv`, `summary.md`, per-call
+raw JSON and an annotated overlay. Reference boxes are the existing saved
+annotations, not independent ground truth. `--dry-run` prints the plan without
+calling the endpoint.

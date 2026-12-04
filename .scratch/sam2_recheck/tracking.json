@@ -1,0 +1,11 @@
+{
+  "frame": 0,
+  "areas": {
+    "1": 1499,
+    "2": 680,
+    "3": 35560
+  },
+  "sam2_device": "cpu",
+  "inference_seconds": 4.141896731999623,
+  "stream": "bbox_cpu"
+}
